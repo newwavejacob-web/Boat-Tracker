@@ -14,6 +14,28 @@ A live, dark-mode maritime radar and supply-chain exception dashboard centered o
 - **Hot-Path Latency Profiler (`backend/metrics.py` & `GET /api/metrics`):** Tracks rolling 200-sample `p50`/`p95`/`p99` latencies for `cpa_ms`, `geofence_eta_ms`, `broadcast_ms`, and `total_tick_ms`, along with `updates_per_sec` and average `payload_kb`.
 - **SQLite WAL Persistence & Live/Replay Time Scrubber (`backend/db.py`):** Persists milestone events immediately and vessel position snapshots every `30s` (`5s` in `MOCK_MODE`) to `data/tracker.db` in WAL mode with 24-hour automatic retention, hydrating the event drawer on restart and powering historical replay via `/api/history/range`, `/api/history/snapshot`, `/api/events`, and the bottom **LIVE / REPLAY** time scrubber.
 
+## Performance & Benchmarks
+
+Benchmarked headless across `100`, `1,000`, and `5,000` simulated vessels (`20` ticks per tier, Port of Melbourne geofences active) using `scripts/benchmark.py`.
+
+### Optimization Summary (5,000 Vessels)
+
+| Metric | Baseline ($O(N^2)$ + Full JSON) | + H3 Spatial Bucketing | + Delta Frames & `orjson` | Total Improvement |
+| :--- | ---: | ---: | ---: | :--- |
+| **CPA p50** | 3,271.59 ms | 375.96 ms | **360.56 ms** | **9.1× faster** |
+| **Broadcast p50** | 161.56 ms | 150.24 ms | **24.42 ms** | **6.6× faster** |
+| **Total Tick p50** | 3,449.65 ms | 541.99 ms | **399.78 ms** | **8.6× faster** |
+| **Payload Size** | 18,840.95 KB | 17,075.16 KB | **12,934.90 KB** | **31% smaller** |
+| **Throughput** | 1,452.8 upd/s | 9,213.3 upd/s | **12,338.3 upd/s** | **8.5× higher** |
+
+### Full Tier Breakdown (Optimized — H3 Res-6 + Delta Frames + `orjson`)
+
+| Vessels | Geofence/ETA p50/p95/p99 (ms) | CPA p50/p95/p99 (ms) | Broadcast p50/p95/p99 (ms) | Total Tick p50/p95/p99 (ms) | Payload (KB) | Throughput (upd/s) |
+| ---: | :--- | :--- | :--- | :--- | ---: | ---: |
+| 100 | 0.30 / 0.32 / 0.32 | 0.35 / 0.40 / 0.41 | 0.10 / 0.12 / 0.14 | 0.75 / 0.84 / 0.86 | 37.82 | 132,067.3 |
+| 1000 | 3.04 / 3.09 / 3.12 | 15.65 / 16.09 / 16.20 | 1.41 / 1.54 / 1.70 | 20.07 / 20.75 / 20.88 | 792.57 | 49,711.5 |
+| 5000 | 15.44 / 15.92 / 16.25 | 360.56 / 384.75 / 386.71 | 24.42 / 26.58 / 26.82 | 399.78 / 426.52 / 426.98 | 12,934.90 | 12,338.3 |
+
 ## Project Structure
 
 ```text
