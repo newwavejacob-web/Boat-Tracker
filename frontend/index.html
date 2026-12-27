@@ -133,9 +133,17 @@
         <span class="manifest-key">Cargo</span>
         <span id="vessel-cargo" class="manifest-val">—</span>
       </div>
+      <div id="vessel-origin-row" class="manifest-row hidden">
+        <span class="manifest-key">Origin Port</span>
+        <span id="vessel-origin" class="manifest-val">—</span>
+      </div>
       <div class="manifest-row">
         <span class="manifest-key">Target Berth</span>
         <span id="vessel-target-berth" class="manifest-val">—</span>
+      </div>
+      <div id="vessel-agent-row" class="manifest-row hidden">
+        <span class="manifest-key">Shipping Agent</span>
+        <span id="vessel-agent" class="manifest-val">—</span>
       </div>
       <div class="manifest-row">
         <span class="manifest-key">Zone / Distance</span>
@@ -144,6 +152,10 @@
       <div id="vessel-dwell-row" class="manifest-row hidden">
         <span class="manifest-key">Anchorage Dwell</span>
         <span id="vessel-dwell" class="manifest-val dwell-val mono">0.0 min</span>
+      </div>
+      <div class="schedule-meta-row">
+        <span class="card-label">Schedule &amp; ETA</span>
+        <span id="vessel-schedule-badge" class="schedule-badge schedule-simulated">SIMULATED</span>
       </div>
       <div class="eta-compare">
         <div class="eta-box">
@@ -154,6 +166,26 @@
           <span class="card-label">Predicted ETA</span>
           <span id="vessel-predicted-eta" class="eta-val mono">—</span>
         </div>
+      </div>
+    </div>
+
+    <!-- Real AIS Static Vessel Particulars (when available) -->
+    <div id="vessel-particulars" class="telemetry-grid hidden">
+      <div class="telemetry-card">
+        <span class="card-label">IMO</span>
+        <span id="vessel-imo" class="card-value mono">—</span>
+      </div>
+      <div class="telemetry-card">
+        <span class="card-label">Callsign</span>
+        <span id="vessel-callsign" class="card-value mono">—</span>
+      </div>
+      <div class="telemetry-card">
+        <span class="card-label">Dimensions</span>
+        <span id="vessel-dimensions" class="card-value mono">—</span>
+      </div>
+      <div class="telemetry-card">
+        <span class="card-label">Draught</span>
+        <span id="vessel-draught" class="card-value mono">—</span>
       </div>
     </div>
 

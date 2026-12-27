@@ -176,12 +176,22 @@
   const exceptionReasonEl = document.getElementById("exception-reason");
   const vesselBolEl = document.getElementById("vessel-bol");
   const vesselCargoEl = document.getElementById("vessel-cargo");
+  const vesselOriginRow = document.getElementById("vessel-origin-row");
+  const vesselOriginEl = document.getElementById("vessel-origin");
   const vesselTargetBerthEl = document.getElementById("vessel-target-berth");
+  const vesselAgentRow = document.getElementById("vessel-agent-row");
+  const vesselAgentEl = document.getElementById("vessel-agent");
   const vesselZoneDetailEl = document.getElementById("vessel-zone-detail");
   const vesselDwellRow = document.getElementById("vessel-dwell-row");
   const vesselDwellEl = document.getElementById("vessel-dwell");
+  const vesselScheduleBadge = document.getElementById("vessel-schedule-badge");
   const vesselScheduledEtaEl = document.getElementById("vessel-scheduled-eta");
   const vesselPredictedEtaEl = document.getElementById("vessel-predicted-eta");
+  const vesselParticularsEl = document.getElementById("vessel-particulars");
+  const vesselImoEl = document.getElementById("vessel-imo");
+  const vesselCallsignEl = document.getElementById("vessel-callsign");
+  const vesselDimensionsEl = document.getElementById("vessel-dimensions");
+  const vesselDraughtEl = document.getElementById("vessel-draught");
   const vesselMmsiEl = document.getElementById("vessel-mmsi");
   const vesselSogEl = document.getElementById("vessel-sog");
   const vesselHeadingEl = document.getElementById("vessel-heading");
@@ -572,7 +582,21 @@
     // Manifest & ETA fields
     vesselBolEl.textContent = vessel.bol_number || "—";
     vesselCargoEl.textContent = vessel.cargo_summary || "—";
+    if (vessel.origin_port) {
+      vesselOriginRow.classList.remove("hidden");
+      vesselOriginEl.textContent = vessel.origin_port;
+    } else {
+      vesselOriginRow.classList.add("hidden");
+    }
+
     vesselTargetBerthEl.textContent = vessel.target_berth || "—";
+
+    if (vessel.shipping_agent) {
+      vesselAgentRow.classList.remove("hidden");
+      vesselAgentEl.textContent = vessel.shipping_agent;
+    } else {
+      vesselAgentRow.classList.add("hidden");
+    }
 
     const distNm =
       typeof vessel.distance_to_berth_nm === "number"
@@ -590,6 +614,23 @@
       vesselDwellRow.classList.add("hidden");
     }
 
+    const schedSource = vessel.schedule_source || "SIMULATED";
+    vesselScheduleBadge.classList.remove(
+      "schedule-live",
+      "schedule-ais",
+      "schedule-simulated"
+    );
+    if (schedSource === "PORTS_VICTORIA") {
+      vesselScheduleBadge.textContent = "LIVE SCHEDULE";
+      vesselScheduleBadge.classList.add("schedule-live");
+    } else if (schedSource === "AIS_STATIC") {
+      vesselScheduleBadge.textContent = "AIS STATIC";
+      vesselScheduleBadge.classList.add("schedule-ais");
+    } else {
+      vesselScheduleBadge.textContent = "SIMULATED";
+      vesselScheduleBadge.classList.add("schedule-simulated");
+    }
+
     vesselScheduledEtaEl.textContent = formatEtaClock(vessel.scheduled_eta);
     const predText =
       zone === "BERTH"
@@ -600,6 +641,36 @@
       : predText;
     vesselPredictedEtaEl.classList.toggle("eta-delayed", Boolean(vessel.delay_risk));
     vesselPredictedEtaEl.classList.toggle("eta-ontime", !vessel.delay_risk);
+
+    // Real AIS static particulars
+    const hasLength = typeof vessel.length === "number" && vessel.length > 0;
+    const hasBeam = typeof vessel.beam === "number" && vessel.beam > 0;
+    const hasParticulars =
+      Boolean(vessel.imo) ||
+      Boolean(vessel.callsign) ||
+      hasLength ||
+      hasBeam ||
+      (typeof vessel.draught === "number" && vessel.draught > 0);
+
+    if (hasParticulars) {
+      vesselParticularsEl.classList.remove("hidden");
+      vesselImoEl.textContent = vessel.imo ? String(vessel.imo) : "—";
+      vesselCallsignEl.textContent = vessel.callsign || "—";
+      vesselDimensionsEl.textContent =
+        hasLength && hasBeam
+          ? `${vessel.length}m × ${vessel.beam}m`
+          : hasLength
+            ? `${vessel.length}m L`
+            : hasBeam
+              ? `${vessel.beam}m B`
+              : "—";
+      vesselDraughtEl.textContent =
+        typeof vessel.draught === "number" && vessel.draught > 0
+          ? `${vessel.draught.toFixed(1)} m`
+          : "—";
+    } else {
+      vesselParticularsEl.classList.add("hidden");
+    }
 
     // Core AIS fields
     vesselMmsiEl.textContent = vessel.mmsi;

@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import httpx
 import orjson
 import websockets
 from dotenv import load_dotenv
@@ -28,6 +29,8 @@ from backend.logistics import (
     PORT_GEOFENCES,
     compute_port_congestion,
     evaluate_vessel_logistics,
+    map_ais_ship_type,
+    parse_ais_static_eta,
     reconstruct_historical_vessel,
 )
 from backend.metrics import LatencyProfiler
@@ -38,6 +41,7 @@ from backend.mock_ais import (
     MockVessel,
     create_mock_fleet,
 )
+from backend.ports_vic import PortsVictoriaSchedule
 
 load_dotenv()
 
@@ -62,6 +66,7 @@ def _parse_positive_int(value: str | None, default: int) -> int:
 
 
 PELYR_WS_URL = "wss://stream.pelyr.com/v1/stream"
+PELYR_REST_VESSELS_URL = "https://api.pelyr.com/v1/vessels"
 PELYR_API_KEY = os.getenv("PELYR_API_KEY", "").strip()
 CARTO_API_KEY = os.getenv("CARTO_API_KEY", "").strip()
 MOCK_MODE = os.getenv("MOCK_MODE", "false").strip().lower() in {
@@ -87,15 +92,16 @@ CPA_INTERVAL_SECONDS = 5.0
 BROADCAST_INTERVAL_SECONDS = 2.0
 SNAPSHOT_PERSIST_INTERVAL_SECONDS = 5.0 if MOCK_MODE else 30.0
 RETENTION_CLEANUP_INTERVAL_SECONDS = 10 * 60.0  # 10 minutes
+PORTS_VIC_REFRESH_SECONDS = 30 * 60.0  # 30 minutes
 
 
 def build_subscribe_payload(bbox: dict[str, float]) -> dict[str, Any]:
-    """Build a Pelyr subscribe frame reusing the single subscription ID."""
+    """Build a Pelyr subscribe frame requesting full position and static fields."""
     return {
         "type": "subscribe",
         "id": SUBSCRIPTION_ID,
         "bbox": [bbox],
-        "fields": "position",
+        "fields": "full",
     }
 
 
@@ -131,6 +137,8 @@ class TrackerState:
         self.mock_fleet: list[MockVessel] = []
         self.profiler = LatencyProfiler()
         self.db: TrackerDB | None = None
+        self.ports_vic = PortsVictoriaSchedule()
+        self.static_cache: dict[str, dict[str, Any]] = {}
         self.vessel_meta: dict[str, tuple[str, str]] = {
             mmsi: (name, ship_type) for mmsi, name, ship_type in VESSEL_TEMPLATES
         }
@@ -224,12 +232,30 @@ class TrackerState:
         heading_val = _parse_angle(data.get("heading"), invalid_sentinels=(511.0, 360.0))
 
         # Preserve prior static metadata if omitted in incremental position frames
-        name = _clean_text(data.get("name")) or (
-            existing.get("name") if existing else None
-        ) or f"VESSEL {mmsi}"
-        ship_type = _clean_text(data.get("ship_type") or data.get("type")) or (
-            existing.get("ship_type") if existing else None
-        ) or "Vessel"
+        static_payload = data.get("static")
+        if isinstance(static_payload, dict):
+            self.upsert_static_data(mmsi, static_payload, refresh_vessel=False)
+
+        inline_static_keys = ("imo", "callsign", "dest", "draught", "eta", "length", "beam", "dim_a", "dim_b", "dim_c", "dim_d")
+        if any(k in data for k in inline_static_keys):
+            self.upsert_static_data(mmsi, data, refresh_vessel=False)
+
+        cached_static = self.static_cache.get(mmsi, {})
+
+        raw_name = _clean_text(data.get("name")) or cached_static.get("name")
+        name = raw_name or (existing.get("name") if existing else None) or f"VESSEL {mmsi}"
+
+        raw_type = (
+            data.get("ship_type")
+            if data.get("ship_type") is not None
+            else data.get("type")
+        )
+        mapped_type = map_ais_ship_type(raw_type) or cached_static.get("ship_type")
+        ship_type = (
+            mapped_type
+            or (existing.get("ship_type") if existing else None)
+            or "Vessel"
+        )
 
         trail: list[list[float]] = (
             list(existing["trail"]) if existing and existing.get("trail") else []
@@ -275,10 +301,14 @@ class TrackerState:
                 "trail": trail,
                 "_ts": ts_now,
                 "_first_seen_ts": seeded_start,
+                "_meta_version": 0,
             }
             if initial_anchorage_age_s > 0.0:
                 record["_anchorage_entered_ts"] = seeded_start
             self.vessels[mmsi] = record
+
+        if cached_static:
+            self._apply_static_fields_to_record(record, cached_static)
 
         record["course"] = effective_heading(record)
         self.vessel_meta[mmsi] = (name, ship_type)
@@ -289,6 +319,7 @@ class TrackerState:
                 now_ts=ts_now,
                 mock_mode=MOCK_MODE,
                 emit_event=self.emit_event if emit_events else None,
+                ports_vic_entry=self.ports_vic.lookup(record.get("name")),
             )
             if not MOCK_MODE:
                 self.profiler.record_stage(
@@ -296,16 +327,133 @@ class TrackerState:
                 )
         return True
 
+    def _apply_static_fields_to_record(
+        self,
+        record: dict[str, Any],
+        static_fields: dict[str, Any],
+    ) -> bool:
+        """Apply cached static attributes onto ``record``; return True if anything changed."""
+        changed = False
+        for key in ("imo", "callsign", "dest", "draught", "length", "beam", "ais_eta"):
+            val = static_fields.get(key)
+            if val is not None and record.get(key) != val:
+                record[key] = val
+                changed = True
+
+        if static_fields.get("_ais_eta_ts") is not None:
+            if record.get("_ais_eta_ts") != static_fields["_ais_eta_ts"]:
+                record["_ais_eta_ts"] = static_fields["_ais_eta_ts"]
+                changed = True
+
+        if static_fields.get("name") and record.get("name") != static_fields["name"]:
+            record["name"] = static_fields["name"]
+            changed = True
+
+        if static_fields.get("ship_type") and record.get("ship_type") != static_fields["ship_type"]:
+            record["ship_type"] = static_fields["ship_type"]
+            changed = True
+
+        return changed
+
+    def upsert_static_data(
+        self,
+        raw_mmsi: Any,
+        static_data: dict[str, Any],
+        refresh_vessel: bool = True,
+    ) -> bool:
+        """Normalize and store Pelyr AIS static vessel data keyed by MMSI."""
+        if raw_mmsi is None or not isinstance(static_data, dict):
+            return False
+        mmsi = str(raw_mmsi).strip()
+        if not mmsi:
+            return False
+
+        cached = self.static_cache.setdefault(mmsi, {})
+
+        name = _clean_text(static_data.get("name"))
+        if name:
+            cached["name"] = name
+
+        raw_type = (
+            static_data.get("type")
+            if static_data.get("type") is not None
+            else static_data.get("ship_type")
+        )
+        ship_type = map_ais_ship_type(raw_type)
+        if ship_type:
+            cached["ship_type"] = ship_type
+
+        imo_val = _parse_float(static_data.get("imo"))
+        if imo_val is not None and imo_val > 0:
+            cached["imo"] = int(imo_val)
+
+        callsign = _clean_text(static_data.get("callsign"))
+        if callsign:
+            cached["callsign"] = callsign
+
+        dest = _clean_text(static_data.get("dest"))
+        if dest:
+            cached["dest"] = dest
+
+        draught = _parse_float(static_data.get("draught"))
+        if draught is not None and draught > 0.0:
+            cached["draught"] = round(draught, 1)
+
+        eta_raw = _clean_text(static_data.get("eta"))
+        if eta_raw:
+            eta_ts = parse_ais_static_eta(eta_raw)
+            cached["ais_eta"] = eta_raw
+            if eta_ts is not None:
+                cached["_ais_eta_ts"] = eta_ts
+
+        length = _parse_float(static_data.get("length"))
+        if length is None or length <= 0:
+            dim_a = _parse_float(static_data.get("dim_a"))
+            dim_b = _parse_float(static_data.get("dim_b"))
+            if dim_a is not None and dim_b is not None and (dim_a + dim_b) > 0:
+                length = dim_a + dim_b
+        if length is not None and length > 0:
+            cached["length"] = round(length, 1)
+
+        beam = _parse_float(static_data.get("beam"))
+        if beam is None or beam <= 0:
+            dim_c = _parse_float(static_data.get("dim_c"))
+            dim_d = _parse_float(static_data.get("dim_d"))
+            if dim_c is not None and dim_d is not None and (dim_c + dim_d) > 0:
+                beam = dim_c + dim_d
+        if beam is not None and beam > 0:
+            cached["beam"] = round(beam, 1)
+
+        if refresh_vessel and mmsi in self.vessels:
+            record = self.vessels[mmsi]
+            if self._apply_static_fields_to_record(record, cached):
+                record["_meta_version"] = int(record.get("_meta_version") or 0) + 1
+            self.vessel_meta[mmsi] = (
+                record.get("name") or f"VESSEL {mmsi}",
+                record.get("ship_type") or "Vessel",
+            )
+            evaluate_vessel_logistics(
+                record,
+                now_ts=time.time(),
+                mock_mode=MOCK_MODE,
+                emit_event=self.emit_event,
+                ports_vic_entry=self.ports_vic.lookup(record.get("name")),
+            )
+
+        return True
+
     def refresh_logistics(self, now_ts: float | None = None) -> float:
         """Advance live dwell timers, ETA exceptions, and return elapsed ms."""
         t0 = time.perf_counter()
         ts = now_ts if now_ts is not None else time.time()
+        ports_vic_lookup = self.ports_vic.lookup
         for vessel in list(self.vessels.values()):
             evaluate_vessel_logistics(
                 vessel,
                 now_ts=ts,
                 mock_mode=MOCK_MODE,
                 emit_event=self.emit_event,
+                ports_vic_entry=ports_vic_lookup(vessel.get("name")),
             )
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.profiler.record_stage("geofence_eta_ms", elapsed_ms)
@@ -349,6 +497,7 @@ class TrackerState:
             vessel.get("delay_risk"),
             vessel.get("delay_minutes"),
             vessel.get("predicted_eta"),
+            vessel.get("_meta_version", 0),
         )
 
     @staticmethod
@@ -424,6 +573,16 @@ class TrackerState:
                 # Newly seen vessel: send full payload including trail & static manifest
                 updated.append({k: v for k, v in vessel.items() if not k.startswith("_")})
                 self._last_broadcast_state[mmsi] = sig
+            elif prev_sig[-1] != sig[-1]:
+                # Static data or Ports Victoria schedule enriched: send updated metadata (no trail)
+                updated.append(
+                    {
+                        k: v
+                        for k, v in vessel.items()
+                        if not k.startswith("_") and k != "trail"
+                    }
+                )
+                self._last_broadcast_state[mmsi] = sig
             elif prev_sig != sig:
                 # Existing vessel: send only changed dynamic fields (no trail or static manifest)
                 updated.append(self._dynamic_vessel_update(vessel))
@@ -479,6 +638,65 @@ def _clean_text(value: Any) -> str | None:
     return text or None
 
 
+async def fetch_pelyr_rest_snapshot(bbox: dict[str, float]) -> None:
+    """Fetch initial position + static vessel data from Pelyr's REST snapshot API."""
+    if MOCK_MODE or not PELYR_API_KEY:
+        return
+
+    bbox_param = f"{bbox['west']},{bbox['south']},{bbox['east']},{bbox['north']}"
+    headers = {"Authorization": f"Bearer {PELYR_API_KEY}"}
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                PELYR_REST_VESSELS_URL,
+                params={"bbox": bbox_param, "max": 500},
+                headers=headers,
+            )
+            if resp.status_code != 200:
+                logger.info(
+                    "Pelyr REST snapshot returned HTTP %s (continuing with WebSocket stream).",
+                    resp.status_code,
+                )
+                return
+
+            payload = resp.json()
+            vessels = payload.get("vessels") or []
+            ingested = 0
+            for item in vessels:
+                if not isinstance(item, dict):
+                    continue
+                mmsi = item.get("mmsi")
+                if mmsi is None:
+                    continue
+
+                static_obj = item.get("static")
+                if isinstance(static_obj, dict):
+                    state.upsert_static_data(mmsi, static_obj, refresh_vessel=False)
+                    lic = static_obj.get("license")
+                    if lic:
+                        state.active_licenses.add(str(lic))
+
+                pos_obj = item.get("position")
+                if isinstance(pos_obj, dict):
+                    pos_with_mmsi = dict(pos_obj)
+                    pos_with_mmsi["mmsi"] = mmsi
+                    if state.upsert_vessel(pos_with_mmsi):
+                        ingested += 1
+                    lic = pos_obj.get("license")
+                    if lic:
+                        state.active_licenses.add(str(lic))
+
+            if ingested:
+                state.profiler.record_updates(ingested)
+                logger.info(
+                    "Ingested %d vessels (with static metadata) from Pelyr REST snapshot.",
+                    ingested,
+                )
+    except Exception as exc:
+        logger.debug("Pelyr REST snapshot unavailable (%s); continuing with WS stream.", exc)
+
+
 async def run_pelyr_stream() -> None:
     """Connect to the Pelyr AIS WebSocket stream and process frames with reconnect logic."""
     if not PELYR_API_KEY:
@@ -522,11 +740,15 @@ async def run_pelyr_stream() -> None:
                                 "Received welcome frame (%d sources). Subscribing to active bbox.",
                                 len(state.attribution_by_id),
                             )
-                            # Step 2: Immediately subscribe to active bounding box
+                            # Step 2: Immediately subscribe to active bounding box (full fields)
                             await ws.send(
                                 orjson.dumps(
                                     build_subscribe_payload(state.active_bbox)
                                 ).decode("utf-8")
+                            )
+                            asyncio.create_task(
+                                fetch_pelyr_rest_snapshot(dict(state.active_bbox)),
+                                name="pelyr_rest_snapshot",
                             )
                             state.connection_status = "connected"
                             state.status_detail = "Live Pelyr AIS Stream"
@@ -544,7 +766,7 @@ async def run_pelyr_stream() -> None:
                         await asyncio.sleep(2.0)
                         continue
 
-                    # Step 3 & 4: Process position and heartbeat frames
+                    # Step 3 & 4: Process position, static, and heartbeat frames
                     async for raw_msg in ws:
                         frame = orjson.loads(raw_msg)
                         msg_type = frame.get("type")
@@ -552,8 +774,25 @@ async def run_pelyr_stream() -> None:
                         if msg_type == "position":
                             data = frame.get("data")
                             if isinstance(data, dict):
+                                frame_static = frame.get("static")
+                                if isinstance(frame_static, dict) and data.get("mmsi") is not None:
+                                    state.upsert_static_data(
+                                        data.get("mmsi"), frame_static, refresh_vessel=False
+                                    )
                                 if state.upsert_vessel(data):
                                     state.profiler.record_updates(1)
+                                license_id = frame.get("license") or data.get("license")
+                                if license_id:
+                                    state.active_licenses.add(str(license_id))
+                        elif msg_type == "static":
+                            data = frame.get("data")
+                            if not isinstance(data, dict):
+                                data = frame.get("static") if isinstance(frame.get("static"), dict) else frame
+                            raw_mmsi = data.get("mmsi") if isinstance(data, dict) else None
+                            if raw_mmsi is None:
+                                raw_mmsi = frame.get("mmsi")
+                            if isinstance(data, dict) and raw_mmsi is not None:
+                                state.upsert_static_data(raw_mmsi, data, refresh_vessel=True)
                                 license_id = frame.get("license") or data.get("license")
                                 if license_id:
                                     state.active_licenses.add(str(license_id))
@@ -788,6 +1027,15 @@ def _get_db() -> TrackerDB:
     return state.db
 
 
+async def ports_vic_refresh_loop() -> None:
+    """Fetch Ports Victoria ship movements on startup and refresh every 30 minutes."""
+    while True:
+        updated = await state.ports_vic.refresh()
+        if updated and state.vessels:
+            state.refresh_logistics()
+        await asyncio.sleep(PORTS_VIC_REFRESH_SECONDS)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """Initialize SQLite WAL DB, hydrate events, and manage background tasks."""
@@ -805,6 +1053,7 @@ async def lifespan(_: FastAPI):
 
     stream_coro = run_mock_stream() if MOCK_MODE else run_pelyr_stream()
     tasks = [
+        asyncio.create_task(ports_vic_refresh_loop(), name="ports_vic_refresh"),
         asyncio.create_task(event_persistence_loop(), name="db_event_writer"),
         asyncio.create_task(stream_coro, name="ais_stream"),
         asyncio.create_task(cpa_and_prune_loop(), name="cpa_prune"),
@@ -864,6 +1113,7 @@ async def health() -> dict[str, Any]:
         "status_detail": state.status_detail,
         "bbox": dict(state.active_bbox),
         "congestion": compute_port_congestion(state.vessels),
+        "ports_vic_entries": len(state.ports_vic.schedules),
         "vessels": len(state.vessels),
         "cpa_alerts": len(state.cpa_alerts),
         "events": len(state.events),
@@ -979,6 +1229,10 @@ async def update_bbox(req: BBoxRequest) -> dict[str, Any]:
                 orjson.dumps(build_subscribe_payload(new_bbox)).decode("utf-8")
             )
             logger.info("Sent updated Pelyr subscribe frame (id=%s): %s", SUBSCRIPTION_ID, new_bbox)
+            asyncio.create_task(
+                fetch_pelyr_rest_snapshot(dict(new_bbox)),
+                name="pelyr_rest_snapshot_bbox",
+            )
         except Exception as exc:
             logger.warning("Failed to send live bbox update on Pelyr WS (%s); will apply on reconnect.", exc)
 
