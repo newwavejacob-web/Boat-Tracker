@@ -1,4 +1,4 @@
-"""Mock AIS vessel generator for testing any tracked ocean bounding box without a live API key."""
+"""Mock AIS vessel generator for Port of Melbourne (AU MEL) and custom ocean regions."""
 
 from __future__ import annotations
 
@@ -7,41 +7,38 @@ import random
 from dataclasses import dataclass
 from typing import Any
 
-DEFAULT_BBOX: dict[str, float] = {
-    "west": -95.5,
-    "south": 28.0,
-    "east": -89.0,
-    "north": 30.0,
-}
+from backend.logistics import PORT_MELBOURNE_BBOX, deterministic_berth_for_mmsi
+
+DEFAULT_BBOX: dict[str, float] = dict(PORT_MELBOURNE_BBOX)
 
 MOCK_ATTRIBUTION = "Simulated AIS Feed (MOCK_MODE=true)"
 
 VESSEL_TEMPLATES: list[tuple[str, str, str]] = [
-    ("367412890", "GULF NAVIGATOR", "Offshore Supply"),
-    ("368104520", "BAYOU CHALLENGER", "Tanker"),
+    ("503118420", "ANL BASS STRAIT", "Container"),
+    ("563098210", "MAERSK MELBOURNE", "Container"),
+    ("636019842", "MSC TASMANIA", "Container"),
+    ("228391044", "CMA CGM VICTORIA", "Container"),
+    ("538007631", "HAPAG SYDNEY", "Container"),
+    ("477291044", "OOCL BRISBANE", "Container"),
+    ("413498210", "COSCO PHILLIP", "Container"),
+    ("372819044", "ONE OCEANIA", "Container"),
+    ("257819200", "HOEGH AUTOLINER", "Ro/Ro Vehicle Carrier"),
+    ("503004192", "SPIRIT OF HOBART", "Ro/Ro Passenger"),
+    ("353918200", "PACIFIC ENDEAVOUR", "Bulk Carrier"),
+    ("564820193", "NYK SOUTHERN CROSS", "Container"),
     ("311048912", "NORDIC HORIZON", "Tanker"),
-    ("538007631", "ATLANTIC TRADER", "Cargo"),
-    ("367551204", "GALVESTON BAY", "Tug"),
-    ("366984120", "MISSISSIPPI QUEEN", "Cargo"),
-    ("636019842", "CRESCENT SPIRIT", "LNG Carrier"),
-    ("367820194", "SABINE PIONEER", "Offshore Supply"),
-    ("353918200", "PELICAN STAR", "Cargo"),
-    ("368440912", "DEEPWATER ENDEAVOR", "Offshore Supply"),
-    ("477291044", "PACIFIC VANGUARD", "Bulk Carrier"),
-    ("367109284", "LOUISIANA BELLE", "Tug"),
-    ("316028491", "CORPUS CHRISTI", "Tanker"),
-    ("538004192", "ORION CARRIER", "Cargo"),
-    ("367903411", "PORT FOURCHON", "Offshore Supply"),
-    ("372819044", "GULF STREAMLINE", "Container"),
-    ("368221094", "ATCHAFALAYA", "Fishing"),
-    ("636092184", "STAR OF HOUSTON", "Tanker"),
-    ("367612098", "BARATARIA RUNNER", "Crew Boat"),
-    ("354820193", "EMERALD WAVE", "Bulk Carrier"),
-    ("367318490", "CALCASIEU PILOT", "Pilot Vessel"),
+    ("636092184", "STAR OF YARRA", "Bulk Carrier"),
+    ("503440912", "PORT PHILLIP PILOT", "Pilot Vessel"),
+    ("503612098", "SVITZER GEELONG", "Tug"),
+    ("503318490", "WEBB DOCK EXPRESS", "Container"),
+    ("354820193", "EMERALD REEFER", "Reefer"),
     ("311092341", "SOLARIS GAS", "LNG Carrier"),
-    ("368771204", "VERMILION RIG", "Offshore Supply"),
-    ("538009811", "TEXAS RANGER", "Tanker"),
-    ("367498210", "DELTA FORCE", "Tug"),
+    ("538004192", "ORION CARRIER", "General Cargo"),
+    ("316028491", "CORAL TRADER", "Tanker"),
+    ("538009811", "SOUTHERN VANGUARD", "General Cargo"),
+    ("503771204", "BELLARINE RUNNER", "Offshore Supply"),
+    ("503903411", "MORNINGTON STAR", "Tug"),
+    ("503498210", "HOBSONS BAY", "Pilot Vessel"),
 ]
 
 
@@ -57,9 +54,22 @@ class MockVessel:
     sog: float
     heading: float
     turn_rate: float = 0.0
+    initial_anchorage_age_s: float = 0.0
+    # Optional scripted arrival behavior for live Port of Melbourne milestone demos
+    target_stop_lat: float | None = None
+    target_stop_sog: float | None = None
+    stay_box: tuple[float, float, float, float] | None = None  # (south, west, north, east)
 
     def step(self, dt_seconds: float, bbox: dict[str, float]) -> None:
-        """Advance vessel position over ``dt_seconds`` and keep inside ``bbox``."""
+        """Advance vessel position over ``dt_seconds`` and respect bounds."""
+        if self.target_stop_lat is not None and self.lat >= self.target_stop_lat:
+            self.sog = self.target_stop_sog if self.target_stop_sog is not None else 0.0
+            self.turn_rate = 0.0
+            self.target_stop_lat = None
+
+        if self.sog <= 0.01:
+            return
+
         dt_hours = dt_seconds / 3600.0
         distance_nm = self.sog * dt_hours
 
@@ -73,15 +83,19 @@ class MockVessel:
         self.lat += dlat
         self.lon += dlon
 
-        width = max(bbox["east"] - bbox["west"], 0.01)
-        height = max(bbox["north"] - bbox["south"], 0.01)
-        pad_lon = min(width * 0.04, 0.08)
-        pad_lat = min(height * 0.04, 0.06)
-
-        min_lat = bbox["south"] + pad_lat
-        max_lat = bbox["north"] - pad_lat
-        min_lon = bbox["west"] + pad_lon
-        max_lon = bbox["east"] - pad_lon
+        if self.stay_box is not None:
+            min_lat, min_lon, max_lat, max_lon = self.stay_box
+            height = max(max_lat - min_lat, 0.002)
+            width = max(max_lon - min_lon, 0.002)
+        else:
+            width = max(bbox["east"] - bbox["west"], 0.01)
+            height = max(bbox["north"] - bbox["south"], 0.01)
+            pad_lon = min(width * 0.04, 0.08)
+            pad_lat = min(height * 0.04, 0.06)
+            min_lat = bbox["south"] + pad_lat
+            max_lat = bbox["north"] - pad_lat
+            min_lon = bbox["west"] + pad_lon
+            max_lon = bbox["east"] - pad_lon
 
         if self.lat < min_lat:
             self.lat = min_lat + min(min_lat - self.lat, height * 0.2)
@@ -115,12 +129,200 @@ def _clamp(value: float, low: float, high: float) -> float:
     return max(low, min(high, value))
 
 
+def _is_port_melbourne_region(bbox: dict[str, float]) -> bool:
+    """Return True when ``bbox`` covers the Port of Melbourne / Port Phillip Bay sector."""
+    return (
+        bbox["south"] <= -37.90
+        and bbox["north"] >= -37.85
+        and bbox["west"] <= 144.85
+        and bbox["east"] >= 144.95
+    )
+
+
+def _create_melbourne_fleet(seed: int = 42) -> list[MockVessel]:
+    """Create a realistic 25-vessel mix across Port Phillip Bay, Anchorage, and Berths."""
+    rng = random.Random(seed)
+    fleet: list[MockVessel] = []
+
+    # Separate templates by deterministic target berth so berthed ships sit in their assigned terminal
+    webb_templates = [
+        t for t in VESSEL_TEMPLATES if deterministic_berth_for_mmsi(t[0]) == "Webb Dock East"
+    ]
+    swanson_templates = [
+        t for t in VESSEL_TEMPLATES if deterministic_berth_for_mmsi(t[0]) == "Swanson Dock West"
+    ]
+
+    used_mmsis: set[str] = set()
+
+    # 1. Two vessels berthed at Webb Dock Terminal (within [-37.848..-37.834, 144.900..144.918])
+    webb_slots = [(-37.839, 144.906), (-37.844, 144.912)]
+    for tpl, (lat, lon) in zip(webb_templates[:2], webb_slots):
+        used_mmsis.add(tpl[0])
+        fleet.append(
+            MockVessel(
+                mmsi=tpl[0],
+                name=tpl[1],
+                ship_type=tpl[2],
+                lat=lat,
+                lon=lon,
+                sog=0.0,
+                heading=352.0,
+            )
+        )
+
+    # 2. Two vessels berthed at Swanson & Appleton Docks (within [-37.822..-37.805, 144.908..144.926])
+    swanson_slots = [(-37.812, 144.914), (-37.818, 144.920)]
+    for tpl, (lat, lon) in zip(swanson_templates[:2], swanson_slots):
+        used_mmsis.add(tpl[0])
+        fleet.append(
+            MockVessel(
+                mmsi=tpl[0],
+                name=tpl[1],
+                ship_type=tpl[2],
+                lat=lat,
+                lon=lon,
+                sog=0.0,
+                heading=15.0,
+            )
+        )
+
+    # 3. One vessel approaching berth just south of its terminal (triggers VESSEL_BERTHED live)
+    if len(webb_templates) > 2:
+        berthing_tpl = webb_templates[2]
+        berthing_start = (-37.8515, 144.909, -37.842)
+    else:
+        berthing_tpl = swanson_templates[2]
+        berthing_start = (-37.8260, 144.917, -37.815)
+    used_mmsis.add(berthing_tpl[0])
+    fleet.append(
+        MockVessel(
+            mmsi=berthing_tpl[0],
+            name=berthing_tpl[1],
+            ship_type=berthing_tpl[2],
+            lat=berthing_start[0],
+            lon=berthing_start[1],
+            sog=5.5,
+            heading=0.0,
+            target_stop_lat=berthing_start[2],
+            target_stop_sog=0.0,
+        )
+    )
+
+    remaining = [t for t in VESSEL_TEMPLATES if t[0] not in used_mmsis]
+
+    # 4. Five vessels dwelling inside Outer Anchorage ([-37.975..-37.890, 144.840..144.935])
+    # Three pre-aged past the 1m mock threshold (immediate exceptions), two about to cross it live
+    anchorage_configs = [
+        (-37.912, 144.872, 0.2, 15.0, 220.0),
+        (-37.930, 144.905, 0.1, 340.0, 165.0),
+        (-37.952, 144.862, 0.3, 45.0, 110.0),
+        (-37.920, 144.918, 0.2, 195.0, 38.0),
+        (-37.958, 144.900, 0.2, 285.0, 28.0),
+    ]
+    anchorage_box = (-37.968, 144.848, -37.898, 144.928)
+    for tpl, (lat, lon, sog, hdg, age_s) in zip(remaining[:5], anchorage_configs):
+        used_mmsis.add(tpl[0])
+        fleet.append(
+            MockVessel(
+                mmsi=tpl[0],
+                name=tpl[1],
+                ship_type=tpl[2],
+                lat=lat,
+                lon=lon,
+                sog=sog,
+                heading=hdg,
+                turn_rate=0.4,
+                initial_anchorage_age_s=age_s,
+                stay_box=anchorage_box,
+            )
+        )
+
+    # 5. One vessel approaching Outer Anchorage from south (triggers VESSEL_ENTERED_ANCHORAGE live)
+    approaching_anchor_tpl = remaining[5]
+    used_mmsis.add(approaching_anchor_tpl[0])
+    fleet.append(
+        MockVessel(
+            mmsi=approaching_anchor_tpl[0],
+            name=approaching_anchor_tpl[1],
+            ship_type=approaching_anchor_tpl[2],
+            lat=-37.9785,
+            lon=144.888,
+            sog=7.0,
+            heading=358.0,
+            target_stop_lat=-37.942,
+            target_stop_sog=0.2,
+            stay_box=(-37.992, 144.855, -37.905, 144.920),
+        )
+    )
+
+    channel_remaining = [t for t in VESSEL_TEMPLATES if t[0] not in used_mmsis]
+
+    # 6. Converging CPA pair in Port Phillip central shipping channel
+    fleet.append(
+        MockVessel(
+            mmsi=channel_remaining[0][0],
+            name=channel_remaining[0][1],
+            ship_type=channel_remaining[0][2],
+            lat=-38.120,
+            lon=144.715,
+            sog=15.0,
+            heading=85.0,
+        )
+    )
+    fleet.append(
+        MockVessel(
+            mmsi=channel_remaining[1][0],
+            name=channel_remaining[1][1],
+            ship_type=channel_remaining[1][2],
+            lat=-38.155,
+            lon=144.760,
+            sog=16.0,
+            heading=5.0,
+        )
+    )
+
+    # 7. Remaining 12 vessels along Port Phillip Heads, South Channel & Bay approaches
+    channel_waypoints = [
+        (-38.285, 144.620, 42.0, 14.5),   # Port Phillip Heads inbound
+        (-38.250, 144.710, 68.0, 13.0),   # South Channel inbound
+        (-38.210, 144.815, 12.0, 15.0),   # Turning north toward Melbourne
+        (-38.140, 144.865, 355.0, 13.5),  # Main shipping fairway northbound
+        (-38.065, 144.875, 182.0, 14.0),  # Outbound main channel
+        (-38.020, 144.810, 165.0, 11.5),  # West bay lane
+        (-38.190, 144.650, 35.0, 12.5),   # Geelong / West Channel approach
+        (-38.110, 144.540, 250.0, 11.0),  # Corio Bay / Geelong channel
+        (-38.260, 144.880, 325.0, 10.5),  # Mornington approach
+        (-38.030, 144.930, 200.0, 12.0),  # Brighton coastal transit
+        (-38.330, 144.550, 48.0, 16.0),   # Bass Strait approach
+        (-38.005, 144.895, 178.0, 9.5),   # Hobsons Bay outbound
+    ]
+
+    for tpl, (lat, lon, hdg, sog) in zip(channel_remaining[2:], channel_waypoints):
+        fleet.append(
+            MockVessel(
+                mmsi=tpl[0],
+                name=tpl[1],
+                ship_type=tpl[2],
+                lat=lat + rng.uniform(-0.004, 0.004),
+                lon=lon + rng.uniform(-0.005, 0.005),
+                sog=sog,
+                heading=hdg,
+                turn_rate=rng.uniform(-0.12, 0.12),
+            )
+        )
+
+    return fleet
+
+
 def create_mock_fleet(
     bbox: dict[str, float] | None = None,
     seed: int = 42,
 ) -> list[MockVessel]:
-    """Create 25 simulated vessels inside ``bbox`` with two converging CPA pairs."""
+    """Create 25 simulated vessels inside ``bbox``."""
     box = bbox or DEFAULT_BBOX
+    if _is_port_melbourne_region(box):
+        return _create_melbourne_fleet(seed=seed)
+
     rng = random.Random(seed)
     fleet: list[MockVessel] = []
 
@@ -140,11 +342,10 @@ def create_mock_fleet(
     min_lat, max_lat = south + pad_lat, north - pad_lat
     min_lon, max_lon = west + pad_lon, east - pad_lon
 
-    # Scale CPA approach distance (~2.5 NM in normal boxes, tighter in tiny harbor boxes)
     offset_lat = min(0.045, height * 0.16)
     offset_lon = min(0.045 / cos_lat, width * 0.16)
 
-    # Scenario 1: Converging eastbound + northbound vessels
+    # Converging CPA Scenario 1
     c1_lat = _clamp(center_lat + height * 0.06, min_lat + offset_lat, max_lat - offset_lat)
     c1_lon = _clamp(center_lon - width * 0.16, min_lon + offset_lon, max_lon - offset_lon)
     fleet.append(
@@ -170,7 +371,7 @@ def create_mock_fleet(
         )
     )
 
-    # Scenario 2: Converging northeast + southwest-bound vessels
+    # Converging CPA Scenario 2
     c2_lat = _clamp(center_lat - height * 0.10, min_lat + offset_lat, max_lat - offset_lat)
     c2_lon = _clamp(center_lon + width * 0.18, min_lon + offset_lon, max_lon - offset_lon)
     fleet.append(
@@ -196,7 +397,6 @@ def create_mock_fleet(
         )
     )
 
-    # Remaining 21 vessels distributed across 6 sub-sectors inside the bounding box
     sector_offsets = [
         (0.28, -0.32),
         (0.32, -0.05),

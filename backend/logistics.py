@@ -1,0 +1,404 @@
+"""Port of Melbourne (AU MEL) geofencing, dwell-time, manifest, and ETA exception engine."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import random
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+# Default bounding box: Port Phillip Bay / Port of Melbourne (AU MEL)
+PORT_MELBOURNE_BBOX: dict[str, float] = {
+    "west": 144.3,
+    "south": -38.4,
+    "east": 145.1,
+    "north": -37.8,
+}
+
+ANCHORAGE_MAX_SOG_KNOTS = 1.5
+DWELL_THRESHOLD_LIVE_MIN = 15.0
+DWELL_THRESHOLD_MOCK_MIN = 1.0
+ETA_SLIP_THRESHOLD_MIN = 30.0
+
+EARTH_RADIUS_NM = 3440.065
+
+PORT_GEOFENCES: list[dict[str, Any]] = [
+    {
+        "id": "outer_anchorage",
+        "name": "Outer Anchorage Zone",
+        "subtitle": "Waiting Area",
+        "zone": "ANCHORAGE",
+        "style": "amber-dashed",
+        "polygon": [
+            [-37.890, 144.840],
+            [-37.890, 144.935],
+            [-37.975, 144.935],
+            [-37.975, 144.840],
+        ],
+    },
+    {
+        "id": "webb_dock",
+        "name": "Webb Dock Terminal",
+        "subtitle": "Berth Zone",
+        "zone": "BERTH",
+        "style": "emerald",
+        "polygon": [
+            [-37.834, 144.900],
+            [-37.834, 144.918],
+            [-37.848, 144.918],
+            [-37.848, 144.900],
+        ],
+    },
+    {
+        "id": "swanson_dock",
+        "name": "Swanson & Appleton Docks",
+        "subtitle": "Berth Zone",
+        "zone": "BERTH",
+        "style": "emerald",
+        "polygon": [
+            [-37.805, 144.908],
+            [-37.805, 144.926],
+            [-37.822, 144.926],
+            [-37.822, 144.908],
+        ],
+    },
+]
+
+BERTH_TARGETS: dict[str, tuple[float, float]] = {
+    "Webb Dock East": (-37.841, 144.909),
+    "Swanson Dock West": (-37.8135, 144.917),
+}
+
+CARGO_CATALOG: list[str] = [
+    "4x 40ft Reefer Containers (Dairy & Produce)",
+    "12x 20ft General Cargo (Industrial Parts)",
+    "Ro/Ro Automotive (180 Vehicles)",
+    "24x 40ft High-Cube Consumer Electronics",
+    "8x 20ft ISO Tank Containers (Food-Grade Liquid)",
+    "16x 40ft Apparel & Retail Freight",
+    "6x 40ft Reefer Containers (Cold-Chain Pharma)",
+    "Breakbulk Structural Steel (420 MT)",
+    "18x 20ft Building Materials & Timber",
+    "10x 40ft Agricultural Machinery Parts",
+]
+
+
+def point_in_polygon(lat: float, lon: float, polygon: list[list[float]]) -> bool:
+    """Return True if ``(lat, lon)`` is inside ``polygon`` using ray-casting."""
+    n = len(polygon)
+    if n < 3:
+        return False
+
+    inside = False
+    j = n - 1
+    for i in range(n):
+        lat_i, lon_i = polygon[i]
+        lat_j, lon_j = polygon[j]
+        if ((lat_i > lat) != (lat_j > lat)) and (
+            lon < (lon_j - lon_i) * (lat - lat_i) / (lat_j - lat_i) + lon_i
+        ):
+            inside = not inside
+        j = i
+    return inside
+
+
+def classify_zone(lat: float, lon: float) -> tuple[str, str | None]:
+    """Classify coordinates against Port of Melbourne geofences."""
+    # Check berth terminals first, then outer anchorage
+    for fence in PORT_GEOFENCES:
+        if fence["zone"] == "BERTH" and point_in_polygon(lat, lon, fence["polygon"]):
+            return "BERTH", fence["name"]
+    for fence in PORT_GEOFENCES:
+        if fence["zone"] == "ANCHORAGE" and point_in_polygon(lat, lon, fence["polygon"]):
+            return "ANCHORAGE", fence["name"]
+    return "IN_TRANSIT", None
+
+
+def haversine_nm(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Compute great-circle distance in nautical miles between two lat/lon points."""
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    d_phi = math.radians(lat2 - lat1)
+    d_lam = math.radians(lon2 - lon1)
+
+    a = (
+        math.sin(d_phi * 0.5) ** 2
+        + math.cos(phi1) * math.cos(phi2) * (math.sin(d_lam * 0.5) ** 2)
+    )
+    c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
+    return EARTH_RADIUS_NM * c
+
+
+def deterministic_berth_for_mmsi(mmsi: str) -> str:
+    """Deterministically assign Webb Dock East or Swanson Dock West from MMSI."""
+    digest = hashlib.sha256(mmsi.encode("utf-8")).digest()
+    return "Webb Dock East" if (digest[0] % 2 == 0) else "Swanson Dock West"
+
+
+def generate_manifest(
+    mmsi: str,
+    first_seen_ts: float,
+    lat: float,
+    lon: float,
+    zone: str,
+    geofence_name: str | None,
+) -> dict[str, Any]:
+    """Deterministically generate a Bill of Lading and shipment manifest from MMSI."""
+    digest = hashlib.sha256(mmsi.encode("utf-8")).digest()
+    seed = int.from_bytes(digest[:8], "big")
+    rng = random.Random(seed)
+
+    bol_num = 10000 + rng.randrange(90000)
+    bol_number = f"MEL-BOL-{bol_num}"
+    cargo_summary = CARGO_CATALOG[rng.randrange(len(CARGO_CATALOG))]
+
+    if geofence_name == "Webb Dock Terminal":
+        target_berth = "Webb Dock East"
+    elif geofence_name == "Swanson & Appleton Docks":
+        target_berth = "Swanson Dock West"
+    else:
+        target_berth = deterministic_berth_for_mmsi(mmsi)
+
+    berth_lat, berth_lon = BERTH_TARGETS[target_berth]
+    dist_nm = haversine_nm(lat, lon, berth_lat, berth_lon)
+
+    if zone == "BERTH":
+        scheduled_eta_ts = first_seen_ts
+    else:
+        # Nominal arrival assuming steady 12.5 kt channel approach + slot buffer
+        nominal_transit_min = (dist_nm / 12.5) * 60.0 + rng.uniform(6.0, 16.0)
+        scheduled_eta_ts = first_seen_ts + nominal_transit_min * 60.0
+
+    return {
+        "bol_number": bol_number,
+        "cargo_summary": cargo_summary,
+        "target_berth": target_berth,
+        "_scheduled_eta_ts": scheduled_eta_ts,
+        "scheduled_eta": _iso_from_ts(scheduled_eta_ts),
+    }
+
+
+def _iso_from_ts(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+
+def make_milestone_event(
+    event_type: str,
+    vessel: dict[str, Any],
+    details: str,
+    ts: float | None = None,
+) -> dict[str, Any]:
+    """Create a structured EDI / webhook simulation milestone event."""
+    now_ts = ts if ts is not None else datetime.now(timezone.utc).timestamp()
+    return {
+        "timestamp": _iso_from_ts(now_ts),
+        "event_type": event_type,
+        "mmsi": str(vessel["mmsi"]),
+        "vessel_name": vessel.get("name") or f"VESSEL {vessel['mmsi']}",
+        "bol_number": vessel.get("bol_number") or "MEL-BOL-00000",
+        "zone": vessel.get("zone") or "IN_TRANSIT",
+        "details": details,
+        "webhook_status": "DISPATCHED (200 OK)",
+    }
+
+
+def evaluate_vessel_logistics(
+    vessel: dict[str, Any],
+    now_ts: float,
+    mock_mode: bool,
+    emit_event: Callable[[dict[str, Any]], None] | None = None,
+) -> None:
+    """Update geofence zone, anchorage dwell time, ETA, exceptions, and milestone events."""
+    lat = float(vessel["lat"])
+    lon = float(vessel["lon"])
+    sog = float(vessel.get("sog") or 0.0)
+
+    prev_zone = vessel.get("_prev_zone")
+    new_zone, geofence_name = classify_zone(lat, lon)
+    vessel["zone"] = new_zone
+    vessel["geofence_name"] = geofence_name
+
+    # Ensure manifest exists
+    if "bol_number" not in vessel:
+        first_seen_ts = float(vessel.get("_first_seen_ts") or now_ts)
+        vessel["_first_seen_ts"] = first_seen_ts
+        manifest = generate_manifest(
+            mmsi=str(vessel["mmsi"]),
+            first_seen_ts=first_seen_ts,
+            lat=lat,
+            lon=lon,
+            zone=new_zone,
+            geofence_name=geofence_name,
+        )
+        vessel.update(manifest)
+
+    # Dwell-time tracking in Outer Anchorage
+    if new_zone == "ANCHORAGE":
+        if vessel.get("_anchorage_entered_ts") is None and sog < ANCHORAGE_MAX_SOG_KNOTS:
+            vessel["_anchorage_entered_ts"] = now_ts
+        entered_ts = vessel.get("_anchorage_entered_ts")
+        if entered_ts is not None:
+            dwell_min = max(0.0, (now_ts - float(entered_ts)) / 60.0)
+            vessel["anchorage_entered_at"] = _iso_from_ts(float(entered_ts))
+            vessel["dwell_minutes"] = round(dwell_min, 1)
+        else:
+            vessel["anchorage_entered_at"] = None
+            vessel["dwell_minutes"] = 0.0
+    else:
+        vessel["_anchorage_entered_ts"] = None
+        vessel["anchorage_entered_at"] = None
+        vessel["dwell_minutes"] = 0.0
+        vessel["_dwell_event_sent"] = False
+
+    # Distance and dynamic ETA calculation
+    target_berth = vessel["target_berth"]
+    berth_lat, berth_lon = BERTH_TARGETS[target_berth]
+    dist_nm = haversine_nm(lat, lon, berth_lat, berth_lon)
+    vessel["distance_to_berth_nm"] = round(dist_nm, 2)
+
+    scheduled_eta_ts = float(vessel["_scheduled_eta_ts"])
+    dwell_threshold = DWELL_THRESHOLD_MOCK_MIN if mock_mode else DWELL_THRESHOLD_LIVE_MIN
+    dwell_minutes = float(vessel.get("dwell_minutes") or 0.0)
+
+    if new_zone == "BERTH":
+        if prev_zone != "BERTH" and vessel.get("_berthed_at_ts") is None:
+            vessel["_berthed_at_ts"] = now_ts
+        berthed_ts = float(vessel.get("_berthed_at_ts") or now_ts)
+        vessel["predicted_eta"] = _iso_from_ts(berthed_ts)
+        vessel["delay_risk"] = False
+        vessel["delay_minutes"] = 0
+        vessel["delay_reason"] = None
+        vessel["_eta_slip_sent"] = False
+    else:
+        vessel["_berthed_at_ts"] = None
+        eff_sog = max(sog, 1.0)
+        predicted_eta_ts = now_ts + (dist_nm / eff_sog) * 3600.0
+        vessel["predicted_eta"] = _iso_from_ts(predicted_eta_ts)
+
+        eta_slip_minutes = max(0.0, (predicted_eta_ts - scheduled_eta_ts) / 60.0)
+        dwell_exceeded = new_zone == "ANCHORAGE" and dwell_minutes > dwell_threshold
+        eta_slipped = eta_slip_minutes > ETA_SLIP_THRESHOLD_MIN
+
+        if dwell_exceeded or eta_slipped:
+            vessel["delay_risk"] = True
+            delay_mins = max(eta_slip_minutes, dwell_minutes if dwell_exceeded else 0.0)
+            vessel["delay_minutes"] = max(1, int(round(delay_mins)))
+            if dwell_exceeded and eta_slipped:
+                vessel["delay_reason"] = (
+                    f"Anchorage dwell {dwell_minutes:.1f}m & ETA slip +{int(round(eta_slip_minutes))}m "
+                    "— Drayage & customs clearance impacted"
+                )
+            elif dwell_exceeded:
+                vessel["delay_reason"] = (
+                    f"Anchorage dwell {dwell_minutes:.1f}m (> {dwell_threshold:.0f}m threshold) "
+                    "— Berth slot & drayage impacted"
+                )
+            else:
+                vessel["delay_reason"] = (
+                    f"Predicted arrival +{int(round(eta_slip_minutes))}m behind schedule "
+                    "— Drayage & customs clearance impacted"
+                )
+        else:
+            vessel["delay_risk"] = False
+            vessel["delay_minutes"] = 0
+            vessel["delay_reason"] = None
+            vessel["_eta_slip_sent"] = False
+
+    # Milestone transition events
+    if emit_event is not None:
+        if prev_zone != "ANCHORAGE" and new_zone == "ANCHORAGE":
+            emit_event(
+                make_milestone_event(
+                    "VESSEL_ENTERED_ANCHORAGE",
+                    vessel,
+                    f"Entered Outer Anchorage Zone at {sog:.1f} kt bound for {target_berth}.",
+                    ts=now_ts,
+                )
+            )
+
+        if (
+            new_zone == "ANCHORAGE"
+            and dwell_minutes > dwell_threshold
+            and not vessel.get("_dwell_event_sent")
+        ):
+            vessel["_dwell_event_sent"] = True
+            emit_event(
+                make_milestone_event(
+                    "DWELL_THRESHOLD_EXCEEDED",
+                    vessel,
+                    f"Anchorage dwell {dwell_minutes:.1f}m exceeded {dwell_threshold:.0f}m SLA threshold.",
+                    ts=now_ts,
+                )
+            )
+
+        if (
+            new_zone != "BERTH"
+            and eta_slipped
+            and not vessel.get("_eta_slip_sent")
+        ):
+            vessel["_eta_slip_sent"] = True
+            emit_event(
+                make_milestone_event(
+                    "ETA_SLIP_DETECTED",
+                    vessel,
+                    f"ETA slipped +{int(round(eta_slip_minutes))}m past schedule for {target_berth}.",
+                    ts=now_ts,
+                )
+            )
+
+        if prev_zone != "BERTH" and new_zone == "BERTH":
+            emit_event(
+                make_milestone_event(
+                    "VESSEL_BERTHED",
+                    vessel,
+                    f"Berthed at {geofence_name} ({target_berth}); cargo discharge ready.",
+                    ts=now_ts,
+                )
+            )
+
+    vessel["_prev_zone"] = new_zone
+
+
+def compute_port_congestion(vessels: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Compute Port of Melbourne congestion KPIs across all tracked vessels."""
+    anchored_dwells: list[float] = []
+    berthed_count = 0
+    in_transit_count = 0
+    exception_count = 0
+
+    for vessel in vessels.values():
+        zone = vessel.get("zone")
+        if zone == "ANCHORAGE" and (
+            vessel.get("_anchorage_entered_ts") is not None
+            or float(vessel.get("sog") or 0.0) < ANCHORAGE_MAX_SOG_KNOTS
+        ):
+            anchored_dwells.append(float(vessel.get("dwell_minutes") or 0.0))
+        elif zone == "BERTH":
+            berthed_count += 1
+        else:
+            in_transit_count += 1
+
+        if vessel.get("delay_risk"):
+            exception_count += 1
+
+    anchored_count = len(anchored_dwells)
+    avg_dwell = (
+        round(sum(anchored_dwells) / anchored_count, 1) if anchored_count > 0 else 0.0
+    )
+
+    if anchored_count < 3:
+        congestion_level = "LOW"
+    elif anchored_count <= 7:
+        congestion_level = "MODERATE"
+    else:
+        congestion_level = "HIGH"
+
+    return {
+        "anchored_count": anchored_count,
+        "berthed_count": berthed_count,
+        "in_transit_count": in_transit_count,
+        "avg_dwell_minutes": avg_dwell,
+        "exception_count": exception_count,
+        "congestion_level": congestion_level,
+    }

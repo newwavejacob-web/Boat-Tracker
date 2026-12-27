@@ -1,14 +1,15 @@
-# Gulf of Mexico Live AIS Ship Tracker
+# Port of Melbourne (AU MEL) AIS & Logistics Exception Engine
 
-A lightweight, dark-mode maritime radar web application tracking live vessel traffic across the Northern Gulf of Mexico (`28.0°N–30.0°N`, `95.5°W–89.0°W`). Built with **FastAPI** and **WebSockets** on the backend, and a zero-build-step **Leaflet.js** dark-radar interface on the frontend (uses keyless **Esri World Dark Gray** tiles by default, or **CartoDB Dark Matter** if `CARTO_API_KEY` is provided).
+A live, dark-mode maritime radar and supply-chain exception dashboard centered on **Port Phillip Bay / Port of Melbourne (`AU MEL`)**. Built with **FastAPI** and **WebSockets** on the backend, and a zero-build-step **Leaflet.js** radar interface on the frontend (using keyless **Esri World Dark Gray** tiles by default, or **CartoDB Dark Matter** if `CARTO_API_KEY` is provided).
 
 ## Features
 
-- **Live Pelyr AIS Stream Integration:** Connects to `wss://stream.pelyr.com/v1/stream`, parses source attributions from the `welcome` frame, subscribes to the Northern Gulf of Mexico bounding box, tracks license attributions, monitors `heartbeat` dropped-frame counts, and handles Pelyr close codes (`4002`, `4010`, `4011` clean exit; `4012` jittered redeploy backoff; `2.0s` standard reconnect).
-- **2D CPA / TCPA Proximity Engine:** Runs every 5 seconds to compute Closest Point of Approach (`CPA`) and Time to CPA (`TCPA`) for nearby moving vessels using 2D velocity vectors, flagging pairs projected to pass within `0.5 NM` in the next `15 minutes`.
-- **Automatic Stale Pruning:** Evicts vessels that have not reported a position update within 15 minutes and retains a 15-point breadcrumb trail per MMSI.
-- **Dark Radar UI:** Smooth in-place MMSI marker updates with directional SVG vessel icons rotated by heading, pulsing amber/red proximity alert rings, toggleable CPA projection lines, an interactive telemetry side panel with breadcrumb trails, and a live HUD.
-- **Offline Mock Mode (`MOCK_MODE=true`):** Simulates 25 moving vessels in the Gulf (including converging CPA scenarios) for testing without an API key.
+- **Port of Melbourne Geofences (`backend/logistics.py`):** Ray-casting point-in-polygon detection for the **Outer Anchorage Zone** (Waiting Area), **Webb Dock Terminal** (Berth Zone), and **Swanson & Appleton Docks** (Berth Zone), rendered as labeled semi-transparent overlays on the map.
+- **Dwell-Time & Port Congestion Index:** Tracks live `anchorage_entered_at` and `dwell_minutes` when vessels sit inside the Outer Anchorage below `1.5` knots, computing live `anchored_count`, `berthed_count`, `avg_dwell_minutes`, and `congestion_level` (`LOW` / `MODERATE` / `HIGH`).
+- **Bill of Lading & Dynamic ETA Exception Engine:** Deterministically binds a mock Bill of Lading (`MEL-BOL-*`), cargo manifest, `target_berth`, and `scheduled_eta` per MMSI, calculates Haversine distance and `predicted_eta`, and flags `delay_risk` exceptions when anchorage dwell exceeds `15 min` (`1 min` in `MOCK_MODE`) or ETA slips more than `30 min`.
+- **Live EDI / Webhook Event Stream:** Emits structured JSON milestone events (`VESSEL_ENTERED_ANCHORAGE`, `DWELL_THRESHOLD_EXCEEDED`, `ETA_SLIP_DETECTED`, `VESSEL_BERTHED`) into a 50-event ring buffer pushed over `/ws/ships` and displayed in a collapsible bottom drawer.
+- **Live Pelyr AIS Stream & Dynamic Region Switching:** Connects to `wss://stream.pelyr.com/v1/stream`, supports live region switching via `POST /api/bbox` (preset ocean regions + **"Track This Area"** viewport control with area-cap protection), 2D CPA/TCPA proximity alerts (`<= 0.5 NM` within `15 min`), and 15-minute stale vessel pruning.
+- **Offline Mock Mode (`MOCK_MODE=true`):** Simulates 25 vessels in Port Phillip Bay across shipping channels, anchorage dwell/exception scenarios, and berth terminals.
 
 ## Project Structure
 
@@ -17,8 +18,9 @@ boat-tracker/
 ├── backend/
 │   ├── __init__.py
 │   ├── cpa.py          # 2D CPA / TCPA proximity math
-│   ├── main.py         # FastAPI app, Pelyr AIS client, /ws/ships endpoint
-│   └── mock_ais.py     # 25-vessel Gulf of Mexico simulator (MOCK_MODE=true)
+│   ├── logistics.py    # Geofences, ray-casting, dwell, BOL manifest, ETA & events
+│   ├── main.py         # FastAPI app, Pelyr AIS client, /api/bbox, /ws/ships
+│   └── mock_ais.py     # 25-vessel AU MEL & multi-region simulator (MOCK_MODE=true)
 ├── frontend/
 │   ├── index.html
 │   ├── styles.css
@@ -65,7 +67,7 @@ boat-tracker/
 uvicorn backend.main:app --reload
 ```
 
-### Mock Mode (test UI with 25 simulated Gulf vessels)
+### Mock Mode (test UI with 25 simulated AU MEL vessels)
 
 ```bash
 MOCK_MODE=true uvicorn backend.main:app --reload

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Gulf of Mexico AIS Ship Tracker</title>
+  <title>Port of Melbourne (AU MEL) AIS &amp; Logistics Exception Engine</title>
   <link
     rel="stylesheet"
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
@@ -13,16 +13,16 @@
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
-  <div id="map" aria-label="Gulf of Mexico AIS vessel radar map"></div>
+  <div id="map" aria-label="Port of Melbourne AIS radar and geofence map"></div>
 
-  <!-- Top-Left Live HUD -->
-  <aside class="hud-panel glass" aria-label="Live radar telemetry HUD">
+  <!-- Top-Left Port Congestion & Radar HUD -->
+  <aside class="hud-panel glass" aria-label="Port of Melbourne congestion and telemetry HUD">
     <div class="hud-header">
       <div class="brand">
         <span class="radar-ping" aria-hidden="true"></span>
         <div>
-          <h1>LIVE AIS RADAR</h1>
-          <p id="region-subtitle" class="subtitle">Gulf of Mexico · 28.0°–30.0°N</p>
+          <h1>AU MEL · PORT RADAR</h1>
+          <p id="region-subtitle" class="subtitle">Port of Melbourne · -38.4° to -37.8°</p>
         </div>
       </div>
       <span id="mode-badge" class="mode-badge hidden">MOCK</span>
@@ -37,6 +37,28 @@
         </span>
       </div>
       <div class="metric-row">
+        <span class="metric-label">Port Congestion</span>
+        <span id="congestion-pill" class="congestion-pill congestion-low">LOW</span>
+      </div>
+      <div class="hud-kpi-grid">
+        <div class="kpi-mini">
+          <span class="kpi-mini-label">Anchored</span>
+          <span id="anchored-count" class="kpi-mini-val mono">0</span>
+        </div>
+        <div class="kpi-mini">
+          <span class="kpi-mini-label">Berthed</span>
+          <span id="berthed-count" class="kpi-mini-val mono">0</span>
+        </div>
+        <div class="kpi-mini">
+          <span class="kpi-mini-label">Avg Dwell</span>
+          <span id="avg-dwell" class="kpi-mini-val mono">0.0m</span>
+        </div>
+        <div class="kpi-mini">
+          <span class="kpi-mini-label">Exceptions</span>
+          <span id="exception-count" class="kpi-mini-val mono alert-zero">0</span>
+        </div>
+      </div>
+      <div class="metric-row">
         <span class="metric-label">Active Vessels</span>
         <span id="vessel-count" class="metric-value mono">0</span>
       </div>
@@ -49,10 +71,10 @@
     <div class="hud-region">
       <label class="metric-label" for="region-preset">Region</label>
       <select id="region-preset" class="region-select" aria-label="Select tracked ocean region">
+        <option value="port-phillip">Port of Melbourne (AU MEL)</option>
         <option value="gulf">Gulf of Mexico</option>
         <option value="english-channel">English Channel</option>
         <option value="singapore-strait">Singapore Strait</option>
-        <option value="port-phillip">Port Phillip Bay (Melbourne)</option>
         <option value="custom" hidden>Custom Area</option>
       </select>
     </div>
@@ -79,14 +101,60 @@
     </div>
   </div>
 
-  <!-- Right Side Interactive Vessel Telemetry Panel -->
-  <aside id="telemetry-panel" class="telemetry-panel glass hidden" aria-label="Selected vessel telemetry">
+  <!-- Right Side Interactive Vessel & Shipment Telemetry Panel -->
+  <aside id="telemetry-panel" class="telemetry-panel glass hidden" aria-label="Selected vessel and shipment telemetry">
     <div class="telemetry-header">
       <div>
-        <span id="vessel-type-badge" class="ship-type-badge">VESSEL</span>
+        <div class="badge-row">
+          <span id="vessel-type-badge" class="ship-type-badge">VESSEL</span>
+          <span id="vessel-zone-badge" class="zone-badge zone-in-transit">IN_TRANSIT</span>
+        </div>
         <h2 id="vessel-name">—</h2>
       </div>
       <button id="close-panel-btn" class="close-btn" type="button" aria-label="Close telemetry panel">&times;</button>
+    </div>
+
+    <!-- Supply Chain Exception Alert Banner -->
+    <div id="vessel-exception-banner" class="exception-banner hidden">
+      <div class="exception-title">
+        <span class="cpa-dot"></span>
+        <span id="exception-headline">DELAY RISK</span>
+      </div>
+      <p id="exception-reason" class="exception-desc">—</p>
+    </div>
+
+    <!-- Shipment Manifest Card -->
+    <div class="manifest-section">
+      <div class="section-header-row">
+        <span class="card-label">Bill of Lading</span>
+        <span id="vessel-bol" class="bol-pill mono">—</span>
+      </div>
+      <div class="manifest-row">
+        <span class="manifest-key">Cargo</span>
+        <span id="vessel-cargo" class="manifest-val">—</span>
+      </div>
+      <div class="manifest-row">
+        <span class="manifest-key">Target Berth</span>
+        <span id="vessel-target-berth" class="manifest-val">—</span>
+      </div>
+      <div class="manifest-row">
+        <span class="manifest-key">Zone / Distance</span>
+        <span id="vessel-zone-detail" class="manifest-val mono">—</span>
+      </div>
+      <div id="vessel-dwell-row" class="manifest-row hidden">
+        <span class="manifest-key">Anchorage Dwell</span>
+        <span id="vessel-dwell" class="manifest-val dwell-val mono">0.0 min</span>
+      </div>
+      <div class="eta-compare">
+        <div class="eta-box">
+          <span class="card-label">Scheduled ETA</span>
+          <span id="vessel-scheduled-eta" class="eta-val mono">—</span>
+        </div>
+        <div class="eta-box">
+          <span class="card-label">Predicted ETA</span>
+          <span id="vessel-predicted-eta" class="eta-val mono">—</span>
+        </div>
+      </div>
     </div>
 
     <div class="telemetry-grid">
@@ -131,10 +199,30 @@
     </div>
   </aside>
 
+  <!-- Collapsible Bottom Milestone Event Drawer (EDI / Webhook Simulator) -->
+  <section id="event-drawer" class="event-drawer glass" aria-label="Live EDI and Webhook Event Stream">
+    <div class="drawer-header" id="drawer-toggle-bar" role="button" tabindex="0" aria-expanded="true">
+      <div class="drawer-title-group">
+        <span class="webhook-live-dot" aria-hidden="true"></span>
+        <span class="drawer-title">Live EDI / Webhook Event Stream</span>
+        <span id="event-count-badge" class="event-count-badge mono">0</span>
+        <span class="webhook-ok-pill mono">200 OK</span>
+      </div>
+      <button id="drawer-toggle-btn" class="drawer-toggle-btn" type="button" aria-label="Toggle event stream drawer">
+        &#9662;
+      </button>
+    </div>
+    <div id="event-stream-body" class="drawer-body">
+      <div id="event-list" class="event-list">
+        <div class="event-empty">Awaiting vessel geofence or ETA milestone events...</div>
+      </div>
+    </div>
+  </section>
+
   <!-- Subtle Attribution Footer -->
   <footer class="map-footer glass" aria-label="AIS source attribution">
     <span id="ais-attribution">AIS Data: Awaiting source attribution...</span>
-    <span class="footer-sep">·</span>
+    <span class="footer-sep">&middot;</span>
     <span id="tile-attribution">Tiles: &copy; Esri World Dark Gray</span>
   </footer>
 

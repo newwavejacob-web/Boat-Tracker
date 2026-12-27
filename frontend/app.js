@@ -1,8 +1,14 @@
 (() => {
   "use strict";
 
-  // Preset ocean regions
+  // Preset ocean regions (Port of Melbourne AU MEL default)
   const PRESET_REGIONS = {
+    "port-phillip": {
+      label: "Port of Melbourne (AU MEL)",
+      bbox: { west: 144.3, south: -38.4, east: 145.1, north: -37.8 },
+      center: [-37.9, 144.89],
+      zoom: 11,
+    },
     gulf: {
       label: "Gulf of Mexico",
       bbox: { west: -95.5, south: 28.0, east: -89.0, north: 30.0 },
@@ -17,18 +23,14 @@
       label: "Singapore Strait",
       bbox: { west: 103.5, south: 1.05, east: 104.35, north: 1.45 },
     },
-    "port-phillip": {
-      label: "Port Phillip Bay (Melbourne)",
-      bbox: { west: 144.35, south: -38.35, east: 145.2, north: -37.8 },
-    },
   };
 
   const MAX_TRACK_AREA_KM2 = 3_200_000;
   const MIN_TRACK_ZOOM = 6;
 
-  // Center on Northern Gulf of Mexico
-  const MAP_CENTER = [29.1, -93.5];
-  const MAP_ZOOM = 7;
+  // Center on Port of Melbourne (AU MEL) terminals & anchorage
+  const MAP_CENTER = [-37.9, 144.89];
+  const MAP_ZOOM = 11;
 
   const map = L.map("map", {
     center: MAP_CENTER,
@@ -55,11 +57,58 @@
     }
   }
 
-  async function initBasemap() {
+  // Layer groups
+  const geofenceLayerGroup = L.layerGroup().addTo(map);
+  const cpaLayerGroup = L.layerGroup().addTo(map);
+  const trailLayerGroup = L.layerGroup().addTo(map);
+  let geofencesRendered = false;
+
+  function renderGeofences(geofences) {
+    if (geofencesRendered || !Array.isArray(geofences) || geofences.length === 0) {
+      return;
+    }
+    geofenceLayerGroup.clearLayers();
+
+    for (const fence of geofences) {
+      const isAnchorage = fence.style === "amber-dashed" || fence.zone === "ANCHORAGE";
+      const color = isAnchorage ? "#f59e0b" : "#10b981";
+      const polygon = L.polygon(fence.polygon, {
+        color,
+        weight: 1.6,
+        opacity: 0.85,
+        dashArray: isAnchorage ? "6 5" : null,
+        fillColor: color,
+        fillOpacity: isAnchorage ? 0.08 : 0.12,
+        interactive: false,
+      }).addTo(geofenceLayerGroup);
+
+      const center = polygon.getBounds().getCenter();
+      const labelText = fence.subtitle
+        ? `${fence.name} · ${fence.subtitle}`
+        : fence.name;
+
+      L.tooltip({
+        permanent: true,
+        direction: "center",
+        interactive: false,
+        className: `geofence-label ${isAnchorage ? "geofence-anchorage" : "geofence-berth"}`,
+      })
+        .setLatLng(center)
+        .setContent(labelText)
+        .addTo(geofenceLayerGroup);
+    }
+
+    geofencesRendered = true;
+  }
+
+  async function initBasemapAndConfig() {
     try {
       const resp = await fetch("/api/config");
       if (resp.ok) {
         const cfg = await resp.json();
+        if (Array.isArray(cfg.geofences)) {
+          renderGeofences(cfg.geofences);
+        }
         if (cfg.carto_api_key) {
           L.tileLayer(
             `https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png?key=${encodeURIComponent(cfg.carto_api_key)}`,
@@ -78,13 +127,13 @@
     attachKeylessDarkBasemap();
   }
 
-  initBasemap();
+  initBasemapAndConfig();
 
   // Dashed cyan indicator showing the currently tracked AIS bounding box
   const activeBoundsRect = L.rectangle(
     [
-      [28.0, -95.5],
-      [30.0, -89.0],
+      [-38.4, 144.3],
+      [-37.8, 145.1],
     ],
     {
       color: "#22d3ee",
@@ -96,10 +145,7 @@
     }
   ).addTo(map);
 
-  const cpaLayerGroup = L.layerGroup().addTo(map);
-  const trailLayerGroup = L.layerGroup().addTo(map);
-
-  // DOM references
+  // DOM references — HUD
   const regionSubtitleEl = document.getElementById("region-subtitle");
   const regionPresetEl = document.getElementById("region-preset");
   const trackAreaWrap = document.getElementById("track-area-wrap");
@@ -107,6 +153,11 @@
   const trackAreaLabel = document.getElementById("track-area-label");
   const connectionPill = document.getElementById("connection-pill");
   const connectionText = document.getElementById("connection-text");
+  const congestionPillEl = document.getElementById("congestion-pill");
+  const anchoredCountEl = document.getElementById("anchored-count");
+  const berthedCountEl = document.getElementById("berthed-count");
+  const avgDwellEl = document.getElementById("avg-dwell");
+  const exceptionCountEl = document.getElementById("exception-count");
   const statusDetailEl = document.getElementById("status-detail");
   const modeBadgeEl = document.getElementById("mode-badge");
   const vesselCountEl = document.getElementById("vessel-count");
@@ -114,10 +165,23 @@
   const toggleCpaEl = document.getElementById("toggle-cpa-lines");
   const aisAttributionEl = document.getElementById("ais-attribution");
 
+  // DOM references — Telemetry & Manifest Side Panel
   const telemetryPanel = document.getElementById("telemetry-panel");
   const closePanelBtn = document.getElementById("close-panel-btn");
   const vesselTypeBadge = document.getElementById("vessel-type-badge");
+  const vesselZoneBadge = document.getElementById("vessel-zone-badge");
   const vesselNameEl = document.getElementById("vessel-name");
+  const vesselExceptionBanner = document.getElementById("vessel-exception-banner");
+  const exceptionHeadlineEl = document.getElementById("exception-headline");
+  const exceptionReasonEl = document.getElementById("exception-reason");
+  const vesselBolEl = document.getElementById("vessel-bol");
+  const vesselCargoEl = document.getElementById("vessel-cargo");
+  const vesselTargetBerthEl = document.getElementById("vessel-target-berth");
+  const vesselZoneDetailEl = document.getElementById("vessel-zone-detail");
+  const vesselDwellRow = document.getElementById("vessel-dwell-row");
+  const vesselDwellEl = document.getElementById("vessel-dwell");
+  const vesselScheduledEtaEl = document.getElementById("vessel-scheduled-eta");
+  const vesselPredictedEtaEl = document.getElementById("vessel-predicted-eta");
   const vesselMmsiEl = document.getElementById("vessel-mmsi");
   const vesselSogEl = document.getElementById("vessel-sog");
   const vesselHeadingEl = document.getElementById("vessel-heading");
@@ -126,6 +190,12 @@
   const vesselUpdatedEl = document.getElementById("vessel-updated");
   const vesselCpaBox = document.getElementById("vessel-cpa-box");
   const vesselCpaList = document.getElementById("vessel-cpa-list");
+
+  // DOM references — Collapsible Milestone Event Drawer
+  const eventDrawer = document.getElementById("event-drawer");
+  const drawerToggleBar = document.getElementById("drawer-toggle-bar");
+  const eventCountBadgeEl = document.getElementById("event-count-badge");
+  const eventListEl = document.getElementById("event-list");
 
   // Application state keyed by MMSI (no full-map redraws)
   const vesselMarkers = new Map();
@@ -138,14 +208,31 @@
   let isProgrammaticMove = false;
   let isUpdatingBbox = false;
   let hasSyncedInitialBbox = false;
+  let lastRenderedEventsSignature = "";
 
-  function buildVesselIcon(vessel, isAlert, isSelected) {
+  function markerStateClasses(vessel, isCpaAlert, isSelected) {
+    const isException = Boolean(vessel.delay_risk);
+    const isAlert = isCpaAlert || isException;
+    const isBerthed = vessel.zone === "BERTH" && !isAlert;
+    const isAnchored = vessel.zone === "ANCHORAGE" && !isAlert;
+    return { isAlert, isBerthed, isAnchored, isSelected };
+  }
+
+  function buildVesselIcon(vessel, isCpaAlert, isSelected) {
     const angle = resolveRotation(vessel);
-    const alertClass = isAlert ? "is-alert" : "";
-    const selectedClass = isSelected ? "is-selected" : "";
+    const flags = markerStateClasses(vessel, isCpaAlert, isSelected);
+    const classes = [
+      "vessel-marker-wrap",
+      flags.isAlert ? "is-alert" : "",
+      flags.isBerthed ? "is-berthed" : "",
+      flags.isAnchored ? "is-anchored" : "",
+      flags.isSelected ? "is-selected" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
 
     const html = `
-      <div class="vessel-marker-wrap ${alertClass} ${selectedClass}">
+      <div class="${classes}">
         <span class="vessel-alert-ring"></span>
         <span class="vessel-selected-ring"></span>
         <svg class="vessel-glyph" viewBox="0 0 24 24" style="transform: rotate(${angle}deg);">
@@ -184,6 +271,25 @@
     return `${diffSec}s ago (${utc})`;
   }
 
+  function formatEtaClock(isoString) {
+    if (!isoString) return "—";
+    const date = new Date(isoString);
+    if (Number.isNaN(date.getTime())) return "—";
+    return date.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  }
+
+  function escapeHtml(text) {
+    return String(text)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
   function updateConnectionHud() {
     const isConnected = localSocketConnected && backendStatus === "connected";
     connectionPill.classList.toggle("status-connected", isConnected);
@@ -197,24 +303,59 @@
     }
   }
 
-  function syncVesselMarkers(vessels, alertMmsiSet) {
+  function updateCongestionHud(congestion) {
+    if (!congestion) return;
+    const level = congestion.congestion_level || "LOW";
+    congestionPillEl.textContent = level;
+    congestionPillEl.classList.remove(
+      "congestion-low",
+      "congestion-moderate",
+      "congestion-high"
+    );
+    if (level === "HIGH") {
+      congestionPillEl.classList.add("congestion-high");
+    } else if (level === "MODERATE") {
+      congestionPillEl.classList.add("congestion-moderate");
+    } else {
+      congestionPillEl.classList.add("congestion-low");
+    }
+
+    anchoredCountEl.textContent = String(congestion.anchored_count ?? 0);
+    berthedCountEl.textContent = String(congestion.berthed_count ?? 0);
+    const avgDwell =
+      typeof congestion.avg_dwell_minutes === "number"
+        ? congestion.avg_dwell_minutes.toFixed(1)
+        : "0.0";
+    avgDwellEl.textContent = `${avgDwell}m`;
+
+    const exCount = congestion.exception_count ?? 0;
+    exceptionCountEl.textContent = String(exCount);
+    exceptionCountEl.classList.toggle("alert-active", exCount > 0);
+    exceptionCountEl.classList.toggle("alert-zero", exCount === 0);
+  }
+
+  function syncVesselMarkers(vessels, cpaMmsiSet) {
     const activeMmsis = new Set();
 
     for (const vessel of vessels) {
       const mmsi = vessel.mmsi;
       activeMmsis.add(mmsi);
-      const isAlert = alertMmsiSet.has(mmsi);
+      const isCpaAlert = cpaMmsiSet.has(mmsi);
       const isSelected = mmsi === selectedMmsi;
       const rotation = resolveRotation(vessel);
+      const flags = markerStateClasses(vessel, isCpaAlert, isSelected);
+      const tooltipText = vessel.bol_number
+        ? `${vessel.name} · ${vessel.bol_number} (${vessel.sog.toFixed(1)} kt)`
+        : `${vessel.name} (${vessel.sog.toFixed(1)} kt)`;
 
       let marker = vesselMarkers.get(mmsi);
       if (!marker) {
         marker = L.marker([vessel.lat, vessel.lon], {
-          icon: buildVesselIcon(vessel, isAlert, isSelected),
+          icon: buildVesselIcon(vessel, isCpaAlert, isSelected),
           riseOnHover: true,
         });
 
-        marker.bindTooltip(`${vessel.name} (${vessel.sog.toFixed(1)} kt)`, {
+        marker.bindTooltip(tooltipText, {
           direction: "top",
           offset: [0, -10],
           className: "vessel-tooltip",
@@ -229,15 +370,17 @@
         vesselMarkers.set(mmsi, marker);
       } else {
         marker.setLatLng([vessel.lat, vessel.lon]);
-        marker.setTooltipContent(`${vessel.name} (${vessel.sog.toFixed(1)} kt)`);
+        marker.setTooltipContent(tooltipText);
 
         const el = marker.getElement();
         if (el) {
           const wrap = el.querySelector(".vessel-marker-wrap");
           const glyph = el.querySelector(".vessel-glyph");
           if (wrap) {
-            wrap.classList.toggle("is-alert", isAlert);
-            wrap.classList.toggle("is-selected", isSelected);
+            wrap.classList.toggle("is-alert", flags.isAlert);
+            wrap.classList.toggle("is-berthed", flags.isBerthed);
+            wrap.classList.toggle("is-anchored", flags.isAnchored);
+            wrap.classList.toggle("is-selected", flags.isSelected);
           }
           if (glyph) {
             glyph.style.transform = `rotate(${rotation}deg)`;
@@ -245,7 +388,7 @@
         }
       }
 
-      marker.setZIndexOffset(isSelected ? 1000 : isAlert ? 500 : 0);
+      marker.setZIndexOffset(isSelected ? 1000 : flags.isAlert ? 500 : 0);
     }
 
     // Remove pruned/stale markers
@@ -267,7 +410,6 @@
     }
 
     for (const alert of alerts) {
-      // Dashed amber-red line linking the converging pair
       L.polyline(
         [
           [alert.lat_a, alert.lon_a],
@@ -286,7 +428,6 @@
         )
         .addTo(cpaLayerGroup);
 
-      // Projected tracks to CPA point
       L.polyline(
         [
           [alert.lat_a, alert.lon_a],
@@ -351,6 +492,62 @@
     telemetryPanel.classList.remove("hidden");
     vesselTypeBadge.textContent = vessel.ship_type || "Vessel";
     vesselNameEl.textContent = vessel.name || `VESSEL ${vessel.mmsi}`;
+
+    const zone = vessel.zone || "IN_TRANSIT";
+    vesselZoneBadge.textContent = zone;
+    vesselZoneBadge.classList.remove("zone-anchorage", "zone-berth", "zone-in-transit");
+    if (zone === "ANCHORAGE") {
+      vesselZoneBadge.classList.add("zone-anchorage");
+    } else if (zone === "BERTH") {
+      vesselZoneBadge.classList.add("zone-berth");
+    } else {
+      vesselZoneBadge.classList.add("zone-in-transit");
+    }
+
+    // Exception Banner
+    if (vessel.delay_risk) {
+      vesselExceptionBanner.classList.remove("hidden");
+      const delayMins = vessel.delay_minutes ? `+${vessel.delay_minutes}m` : "ACTIVE";
+      exceptionHeadlineEl.textContent = `DELAY RISK: ${delayMins} — EXCEPTION FLAGGED`;
+      exceptionReasonEl.textContent =
+        vessel.delay_reason || "Drayage & customs clearance impacted";
+    } else {
+      vesselExceptionBanner.classList.add("hidden");
+    }
+
+    // Manifest & ETA fields
+    vesselBolEl.textContent = vessel.bol_number || "—";
+    vesselCargoEl.textContent = vessel.cargo_summary || "—";
+    vesselTargetBerthEl.textContent = vessel.target_berth || "—";
+
+    const distNm =
+      typeof vessel.distance_to_berth_nm === "number"
+        ? `${vessel.distance_to_berth_nm.toFixed(2)} NM`
+        : "—";
+    vesselZoneDetailEl.textContent = vessel.geofence_name
+      ? `${vessel.geofence_name} (${distNm})`
+      : `${zone} (${distNm} to berth)`;
+
+    if (zone === "ANCHORAGE" || (vessel.dwell_minutes && vessel.dwell_minutes > 0)) {
+      vesselDwellRow.classList.remove("hidden");
+      const dwellVal = Number(vessel.dwell_minutes || 0).toFixed(1);
+      vesselDwellEl.textContent = `${dwellVal} min`;
+    } else {
+      vesselDwellRow.classList.add("hidden");
+    }
+
+    vesselScheduledEtaEl.textContent = formatEtaClock(vessel.scheduled_eta);
+    const predText =
+      zone === "BERTH"
+        ? `Arrived (${formatEtaClock(vessel.predicted_eta)})`
+        : formatEtaClock(vessel.predicted_eta);
+    vesselPredictedEtaEl.textContent = vessel.delay_risk && vessel.delay_minutes
+      ? `${predText} (+${vessel.delay_minutes}m)`
+      : predText;
+    vesselPredictedEtaEl.classList.toggle("eta-delayed", Boolean(vessel.delay_risk));
+    vesselPredictedEtaEl.classList.toggle("eta-ontime", !vessel.delay_risk);
+
+    // Core AIS fields
     vesselMmsiEl.textContent = vessel.mmsi;
     vesselSogEl.textContent =
       typeof vessel.sog === "number" ? `${vessel.sog.toFixed(1)} kt` : "—";
@@ -393,13 +590,86 @@
     renderSelectedTrail(vessel);
   }
 
-  function escapeHtml(text) {
-    return String(text)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+  function eventTagClass(eventType) {
+    if (eventType === "VESSEL_BERTHED") return "ev-berthed";
+    if (eventType === "VESSEL_ENTERED_ANCHORAGE") return "ev-anchorage";
+    if (eventType === "DWELL_THRESHOLD_EXCEEDED") return "ev-dwell";
+    return "ev-slip";
   }
+
+  function renderMilestoneEvents(events) {
+    const list = Array.isArray(events) ? events : [];
+    eventCountBadgeEl.textContent = String(list.length);
+
+    const sig =
+      list.length > 0
+        ? `${list.length}:${list[0].timestamp}:${list[0].event_type}:${list[0].mmsi}`
+        : "empty";
+    if (sig === lastRenderedEventsSignature) {
+      return;
+    }
+    lastRenderedEventsSignature = sig;
+
+    if (list.length === 0) {
+      eventListEl.innerHTML =
+        '<div class="event-empty">Awaiting vessel geofence or ETA milestone events...</div>';
+      return;
+    }
+
+    eventListEl.innerHTML = "";
+    for (const ev of list) {
+      const row = document.createElement("div");
+      row.className = "event-row";
+      const timeStr = ev.timestamp ? ev.timestamp.slice(11, 19) + "Z" : "—";
+      const jsonPayload = JSON.stringify({
+        timestamp: ev.timestamp,
+        event_type: ev.event_type,
+        mmsi: ev.mmsi,
+        bol_number: ev.bol_number,
+        zone: ev.zone,
+        details: ev.details,
+        webhook_status: ev.webhook_status,
+      });
+
+      row.innerHTML = `
+        <div class="event-row-top">
+          <div class="event-row-badges">
+            <span class="event-type-tag ${eventTagClass(ev.event_type)}">${escapeHtml(ev.event_type)}</span>
+            <span class="event-meta-text mono">${escapeHtml(ev.bol_number)} · MMSI ${escapeHtml(ev.mmsi)}</span>
+          </div>
+          <span class="event-time mono">${escapeHtml(timeStr)} · ${escapeHtml(ev.webhook_status)}</span>
+        </div>
+        <div class="event-json-line mono">${escapeHtml(jsonPayload)}</div>
+      `;
+
+      row.addEventListener("click", () => {
+        if (latestVesselsByMmsi.has(ev.mmsi)) {
+          const vessel = latestVesselsByMmsi.get(ev.mmsi);
+          selectVessel(ev.mmsi);
+          isProgrammaticMove = true;
+          map.panTo([vessel.lat, vessel.lon], { animate: true });
+          setTimeout(() => {
+            isProgrammaticMove = false;
+          }, 350);
+        }
+      });
+
+      eventListEl.appendChild(row);
+    }
+  }
+
+  function toggleEventDrawer() {
+    const collapsed = eventDrawer.classList.toggle("is-collapsed");
+    drawerToggleBar.setAttribute("aria-expanded", String(!collapsed));
+  }
+
+  drawerToggleBar.addEventListener("click", toggleEventDrawer);
+  drawerToggleBar.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" || ev.key === " ") {
+      ev.preventDefault();
+      toggleEventDrawer();
+    }
+  });
 
   function selectVessel(mmsi) {
     const previousMmsi = selectedMmsi;
@@ -484,6 +754,8 @@
     alertCountEl.textContent = "0";
     alertCountEl.classList.remove("alert-active");
     alertCountEl.classList.add("alert-zero");
+    lastRenderedEventsSignature = "";
+    renderMilestoneEvents([]);
   }
 
   function normalizeViewportBounds(bounds) {
@@ -623,12 +895,20 @@
     backendStatusDetail = snapshot.status_detail || "";
     updateConnectionHud();
 
+    if (Array.isArray(snapshot.geofences)) {
+      renderGeofences(snapshot.geofences);
+    }
+
+    if (snapshot.congestion) {
+      updateCongestionHud(snapshot.congestion);
+    }
+
     if (snapshot.bbox) {
       syncActiveBboxUI(snapshot.bbox);
       if (!hasSyncedInitialBbox) {
         hasSyncedInitialBbox = true;
         const presetKey = matchPresetKey(snapshot.bbox);
-        if (presetKey !== "gulf") {
+        if (presetKey !== "port-phillip") {
           fitMapToRegion(snapshot.bbox, PRESET_REGIONS[presetKey]);
         }
       }
@@ -647,20 +927,21 @@
     if (attributions.length > 0) {
       aisAttributionEl.textContent = `AIS Source: ${attributions.join(" | ")}`;
     } else if (snapshot.mock_mode) {
-      aisAttributionEl.textContent = "AIS Source: Simulated Gulf AIS Feed (MOCK_MODE=true)";
+      aisAttributionEl.textContent = "AIS Source: Simulated AU MEL Feed (MOCK_MODE=true)";
     }
 
     latestVesselsByMmsi = new Map(vessels.map((v) => [v.mmsi, v]));
     latestAlerts = alerts;
 
-    const alertMmsiSet = new Set();
+    const cpaMmsiSet = new Set();
     for (const alert of alerts) {
-      alertMmsiSet.add(alert.mmsi_a);
-      alertMmsiSet.add(alert.mmsi_b);
+      cpaMmsiSet.add(alert.mmsi_a);
+      cpaMmsiSet.add(alert.mmsi_b);
     }
 
-    syncVesselMarkers(vessels, alertMmsiSet);
+    syncVesselMarkers(vessels, cpaMmsiSet);
     renderCpaLines(alerts);
+    renderMilestoneEvents(snapshot.events);
 
     if (selectedMmsi) {
       renderTelemetryPanel(latestVesselsByMmsi.get(selectedMmsi) || null);

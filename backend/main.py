@@ -1,4 +1,4 @@
-"""FastAPI backend for the Gulf of Mexico live AIS Ship Tracker."""
+"""FastAPI backend for the Port of Melbourne (AU MEL) AIS & Logistics Exception Engine."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import math
 import os
 import random
 import time
+from collections import deque
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,6 +23,11 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.cpa import compute_cpa_alerts, effective_heading
+from backend.logistics import (
+    PORT_GEOFENCES,
+    compute_port_congestion,
+    evaluate_vessel_logistics,
+)
 from backend.mock_ais import DEFAULT_BBOX, MOCK_ATTRIBUTION, MockVessel, create_mock_fleet
 
 load_dotenv()
@@ -45,7 +51,7 @@ MOCK_MODE = os.getenv("MOCK_MODE", "false").strip().lower() in {
     "on",
 }
 
-SUBSCRIPTION_ID = "gulf"
+SUBSCRIPTION_ID = "au-mel"
 EARTH_RADIUS_KM = 6371.0088
 # Stay safely below Pelyr's 3,500,000 km² free-tier bounding box limit
 MAX_BBOX_AREA_KM2 = 3_200_000.0
@@ -55,6 +61,7 @@ REDEPLOY_CLOSE_CODE = 4012
 
 STALE_VESSEL_SECONDS = 15 * 60  # 15 minutes
 MAX_TRAIL_POINTS = 15
+MAX_MILESTONE_EVENTS = 50
 CPA_INTERVAL_SECONDS = 5.0
 BROADCAST_INTERVAL_SECONDS = 2.0
 
@@ -88,11 +95,12 @@ class BBoxRequest(BaseModel):
 
 
 class TrackerState:
-    """Shared in-memory state for tracked vessels, CPA alerts, and stream status."""
+    """Shared in-memory state for tracked vessels, logistics exceptions, and stream status."""
 
     def __init__(self) -> None:
         self.vessels: dict[str, dict[str, Any]] = {}
         self.cpa_alerts: list[dict[str, Any]] = []
+        self.events: deque[dict[str, Any]] = deque(maxlen=MAX_MILESTONE_EVENTS)
         self.attribution_by_id: dict[str, str] = {}
         self.active_licenses: set[str] = set()
         self.active_bbox: dict[str, float] = dict(DEFAULT_BBOX)
@@ -102,19 +110,34 @@ class TrackerState:
         self.status_detail: str = "Initializing stream..."
         self.ws_clients: set[WebSocket] = set()
 
+    def emit_event(self, event: dict[str, Any]) -> None:
+        """Append a logistics milestone event (newest-first) to the ring buffer."""
+        self.events.appendleft(event)
+
     def reseed_mock_fleet(self, bbox: dict[str, float]) -> None:
         """Regenerate 25 simulated vessels and initial trails inside ``bbox``."""
         self.mock_fleet = create_mock_fleet(bbox=bbox)
-        for _ in range(5):
+        for step_idx in range(5):
             for vessel in self.mock_fleet:
                 vessel.step(15.0, bbox)
-                self.upsert_vessel(vessel.to_position_dict())
+                self.upsert_vessel(
+                    vessel.to_position_dict(),
+                    initial_anchorage_age_s=vessel.initial_anchorage_age_s
+                    if step_idx == 0
+                    else 0.0,
+                    emit_events=True,
+                )
         self.cpa_alerts = compute_cpa_alerts(
             self.vessels, threshold_nm=0.5, horizon_minutes=15.0
         )
 
-    def upsert_vessel(self, data: dict[str, Any]) -> None:
-        """Insert or update an active vessel keyed by MMSI."""
+    def upsert_vessel(
+        self,
+        data: dict[str, Any],
+        initial_anchorage_age_s: float = 0.0,
+        emit_events: bool = True,
+    ) -> None:
+        """Insert or update an active vessel keyed by MMSI and evaluate port logistics."""
         raw_mmsi = data.get("mmsi")
         lat = data.get("lat")
         lon = data.get("lon")
@@ -165,21 +188,60 @@ class TrackerState:
             if len(trail) > MAX_TRAIL_POINTS:
                 trail = trail[-MAX_TRAIL_POINTS:]
 
-        record: dict[str, Any] = {
-            "mmsi": mmsi,
-            "name": name,
-            "lat": point[0],
-            "lon": point[1],
-            "sog": round(sog_val, 2) if sog_val is not None else 0.0,
-            "cog": round(cog_val, 1) if cog_val is not None else None,
-            "heading": round(heading_val, 1) if heading_val is not None else None,
-            "ship_type": ship_type,
-            "last_updated": now_iso,
-            "trail": trail,
-            "_ts": now,
-        }
+        if existing is not None:
+            record = existing
+            record.update(
+                {
+                    "name": name,
+                    "lat": point[0],
+                    "lon": point[1],
+                    "sog": round(sog_val, 2) if sog_val is not None else 0.0,
+                    "cog": round(cog_val, 1) if cog_val is not None else None,
+                    "heading": round(heading_val, 1) if heading_val is not None else None,
+                    "ship_type": ship_type,
+                    "last_updated": now_iso,
+                    "trail": trail,
+                    "_ts": now,
+                }
+            )
+        else:
+            seeded_start = now - max(0.0, initial_anchorage_age_s)
+            record = {
+                "mmsi": mmsi,
+                "name": name,
+                "lat": point[0],
+                "lon": point[1],
+                "sog": round(sog_val, 2) if sog_val is not None else 0.0,
+                "cog": round(cog_val, 1) if cog_val is not None else None,
+                "heading": round(heading_val, 1) if heading_val is not None else None,
+                "ship_type": ship_type,
+                "last_updated": now_iso,
+                "trail": trail,
+                "_ts": now,
+                "_first_seen_ts": seeded_start,
+            }
+            if initial_anchorage_age_s > 0.0:
+                record["_anchorage_entered_ts"] = seeded_start
+            self.vessels[mmsi] = record
+
         record["course"] = effective_heading(record)
-        self.vessels[mmsi] = record
+        evaluate_vessel_logistics(
+            record,
+            now_ts=now,
+            mock_mode=MOCK_MODE,
+            emit_event=self.emit_event if emit_events else None,
+        )
+
+    def refresh_logistics(self) -> None:
+        """Advance live dwell timers, ETA exceptions, and milestone transitions."""
+        now = time.time()
+        for vessel in list(self.vessels.values()):
+            evaluate_vessel_logistics(
+                vessel,
+                now_ts=now,
+                mock_mode=MOCK_MODE,
+                emit_event=self.emit_event,
+            )
 
     def prune_stale_vessels(self) -> int:
         """Remove vessels that have not reported in the last 15 minutes."""
@@ -208,6 +270,7 @@ class TrackerState:
 
     def build_snapshot(self) -> dict[str, Any]:
         """Build JSON-serializable state payload for /ws/ships clients."""
+        self.refresh_logistics()
         vessels_payload = [
             {k: v for k, v in vessel.items() if not k.startswith("_")}
             for vessel in self.vessels.values()
@@ -219,9 +282,12 @@ class TrackerState:
             "status_detail": self.status_detail,
             "mock_mode": MOCK_MODE,
             "bbox": dict(self.active_bbox),
+            "geofences": PORT_GEOFENCES,
+            "congestion": compute_port_congestion(self.vessels),
             "vessel_count": len(vessels_payload),
             "vessels": vessels_payload,
             "alerts": self.cpa_alerts,
+            "events": list(self.events),
             "attributions": self.active_attributions(),
         }
 
@@ -398,12 +464,13 @@ async def run_mock_stream() -> None:
 
 
 async def cpa_and_prune_loop() -> None:
-    """Prune stale vessels (>15 min) and compute CPA/TCPA alerts every 5 seconds."""
+    """Prune stale vessels (>15 min), refresh dwell/ETA timers, and compute CPA alerts every 5s."""
     while True:
         await asyncio.sleep(CPA_INTERVAL_SECONDS)
         pruned = state.prune_stale_vessels()
         if pruned:
             logger.info("Pruned %d stale vessels (>15m without update).", pruned)
+        state.refresh_logistics()
         state.cpa_alerts = compute_cpa_alerts(
             state.vessels, threshold_nm=0.5, horizon_minutes=15.0
         )
@@ -453,8 +520,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="Gulf of Mexico AIS Ship Tracker",
-    version="1.0.0",
+    title="Port of Melbourne (AU MEL) AIS & Logistics Exception Engine",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -469,9 +536,11 @@ async def index() -> FileResponse:
 
 @app.get("/api/config")
 async def client_config() -> dict[str, Any]:
-    """Return optional basemap configuration for the frontend."""
+    """Return optional basemap configuration and port geofences for the frontend."""
     return {
         "carto_api_key": CARTO_API_KEY,
+        "geofences": PORT_GEOFENCES,
+        "default_bbox": DEFAULT_BBOX,
     }
 
 
@@ -484,8 +553,10 @@ async def health() -> dict[str, Any]:
         "connection_status": state.connection_status,
         "status_detail": state.status_detail,
         "bbox": dict(state.active_bbox),
+        "congestion": compute_port_congestion(state.vessels),
         "vessels": len(state.vessels),
         "cpa_alerts": len(state.cpa_alerts),
+        "events": len(state.events),
     }
 
 
@@ -528,6 +599,7 @@ async def update_bbox(req: BBoxRequest) -> dict[str, Any]:
     state.active_bbox = new_bbox
     state.vessels.clear()
     state.cpa_alerts.clear()
+    state.events.clear()
     state.active_licenses.clear()
 
     if MOCK_MODE:
