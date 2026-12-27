@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+import orjson
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -49,6 +50,9 @@ def run_benchmark(vessel_count: int, ticks: int) -> dict[str, Any]:
                 now_iso=step_iso,
             )
 
+    # Establish baseline snapshot before timing steady-state delta ticks
+    state.build_snapshot(refresh_logistics=False, sync_delta_baseline=True)
+
     total_loop_ms = 0.0
     for tick_idx in range(ticks):
         tick_ts = base_now + (tick_idx + 1) * 1.5
@@ -77,17 +81,16 @@ def run_benchmark(vessel_count: int, ticks: int) -> dict[str, Any]:
             )
         geofence_eta_ms = (time.perf_counter() - t0) * 1000.0
 
-        # Stage 2: Pairwise CPA / TCPA collision checks
+        # Stage 2: Pairwise CPA / TCPA collision checks (H3 Res-6 spatial bucketing)
         t1 = time.perf_counter()
         state.cpa_alerts = compute_cpa_alerts(
             state.vessels, threshold_nm=0.5, horizon_minutes=15.0
         )
         cpa_ms = (time.perf_counter() - t1) * 1000.0
 
-        # Stage 3: Snapshot construction & JSON serialization
+        # Stage 3: Delta frame construction & orjson serialization
         t2 = time.perf_counter()
-        payload = json.dumps(state.build_snapshot(refresh_logistics=False))
-        payload_bytes = len(payload.encode("utf-8"))
+        payload_bytes = orjson.dumps(state.build_delta(refresh_logistics=False))
         broadcast_ms = (time.perf_counter() - t2) * 1000.0
 
         total_tick_ms = (time.perf_counter() - t_tick_start) * 1000.0
@@ -97,7 +100,7 @@ def run_benchmark(vessel_count: int, ticks: int) -> dict[str, Any]:
         profiler.record_stage("cpa_ms", cpa_ms)
         profiler.record_stage("broadcast_ms", broadcast_ms)
         profiler.record_stage("total_tick_ms", total_tick_ms)
-        profiler.record_payload_bytes(payload_bytes)
+        profiler.record_payload_bytes(len(payload_bytes))
 
     snap = profiler.snapshot(vessel_count=len(state.vessels))
     snap["updates_per_sec"] = (
@@ -168,7 +171,7 @@ def main() -> None:
         results.append(run_benchmark(vessel_count=count, ticks=args.ticks))
 
     if args.json:
-        print(json.dumps(results, indent=2))
+        print(orjson.dumps(results, option=orjson.OPT_INDENT_2).decode("utf-8"))
     else:
         print_markdown_table(results, ticks=args.ticks)
 

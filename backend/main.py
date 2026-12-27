@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import math
 import os
@@ -15,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+import orjson
 import websockets
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -136,13 +136,18 @@ class TrackerState:
         }
         self.pending_db_events: list[dict[str, Any]] = []
         self._event_flush_signal: asyncio.Event | None = None
+        self._last_broadcast_state: dict[str, tuple[Any, ...]] = {}
+        self._pending_ws_events: list[dict[str, Any]] = []
         self.connection_status: str = "reconnecting"
         self.status_detail: str = "Initializing stream..."
         self.ws_clients: set[WebSocket] = set()
 
     def emit_event(self, event: dict[str, Any]) -> None:
-        """Append a milestone event (newest-first) and queue immediate SQLite persistence."""
+        """Append a milestone event (newest-first) and queue WS delta & SQLite persistence."""
         self.events.appendleft(event)
+        self._pending_ws_events.append(event)
+        if len(self._pending_ws_events) > MAX_MILESTONE_EVENTS:
+            self._pending_ws_events = self._pending_ws_events[-MAX_MILESTONE_EVENTS:]
         if self.db is not None:
             self.pending_db_events.append(event)
             if self._event_flush_signal is not None:
@@ -331,14 +336,59 @@ class TrackerState:
                     seen.append(text)
         return seen
 
-    def build_snapshot(self, refresh_logistics: bool = False) -> dict[str, Any]:
-        """Build JSON-serializable state payload for /ws/ships clients."""
+    @staticmethod
+    def _delta_signature(vessel: dict[str, Any]) -> tuple[Any, ...]:
+        return (
+            vessel["lat"],
+            vessel["lon"],
+            vessel["sog"],
+            vessel.get("heading"),
+            vessel.get("course"),
+            vessel.get("zone"),
+            vessel.get("dwell_minutes"),
+            vessel.get("delay_risk"),
+            vessel.get("delay_minutes"),
+            vessel.get("predicted_eta"),
+        )
+
+    @staticmethod
+    def _dynamic_vessel_update(vessel: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "mmsi": vessel["mmsi"],
+            "lat": vessel["lat"],
+            "lon": vessel["lon"],
+            "sog": vessel["sog"],
+            "heading": vessel.get("heading"),
+            "course": vessel.get("course"),
+            "zone": vessel.get("zone"),
+            "geofence_name": vessel.get("geofence_name"),
+            "distance_to_berth_nm": vessel.get("distance_to_berth_nm"),
+            "dwell_minutes": vessel.get("dwell_minutes"),
+            "delay_risk": vessel.get("delay_risk"),
+            "delay_minutes": vessel.get("delay_minutes"),
+            "delay_reason": vessel.get("delay_reason"),
+            "predicted_eta": vessel.get("predicted_eta"),
+            "last_updated": vessel.get("last_updated"),
+        }
+
+    def build_snapshot(
+        self,
+        refresh_logistics: bool = False,
+        sync_delta_baseline: bool = False,
+    ) -> dict[str, Any]:
+        """Build full JSON-serializable snapshot payload for initial /ws/ships connect."""
         if refresh_logistics:
             self.refresh_logistics()
         vessels_payload = [
             {k: v for k, v in vessel.items() if not k.startswith("_")}
             for vessel in self.vessels.values()
         ]
+        if sync_delta_baseline:
+            self._last_broadcast_state = {
+                mmsi: self._delta_signature(v) for mmsi, v in self.vessels.items()
+            }
+            self._pending_ws_events.clear()
+
         return {
             "type": "snapshot",
             "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -350,8 +400,51 @@ class TrackerState:
             "congestion": compute_port_congestion(self.vessels),
             "vessel_count": len(vessels_payload),
             "vessels": vessels_payload,
-            "alerts": self.cpa_alerts,
+            "cpa_alerts": self.cpa_alerts,
             "events": list(self.events),
+            "attributions": self.active_attributions(),
+        }
+
+    def build_delta(self, refresh_logistics: bool = False) -> dict[str, Any]:
+        """Build compact delta frame containing only changed vessels, removals, and new events."""
+        if refresh_logistics:
+            self.refresh_logistics()
+
+        removed = [
+            mmsi for mmsi in self._last_broadcast_state if mmsi not in self.vessels
+        ]
+        for mmsi in removed:
+            self._last_broadcast_state.pop(mmsi, None)
+
+        updated: list[dict[str, Any]] = []
+        for mmsi, vessel in self.vessels.items():
+            sig = self._delta_signature(vessel)
+            prev_sig = self._last_broadcast_state.get(mmsi)
+            if prev_sig is None:
+                # Newly seen vessel: send full payload including trail & static manifest
+                updated.append({k: v for k, v in vessel.items() if not k.startswith("_")})
+                self._last_broadcast_state[mmsi] = sig
+            elif prev_sig != sig:
+                # Existing vessel: send only changed dynamic fields (no trail or static manifest)
+                updated.append(self._dynamic_vessel_update(vessel))
+                self._last_broadcast_state[mmsi] = sig
+
+        new_events = list(reversed(self._pending_ws_events))
+        self._pending_ws_events.clear()
+
+        return {
+            "type": "delta",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "connection_status": self.connection_status,
+            "status_detail": self.status_detail,
+            "mock_mode": MOCK_MODE,
+            "bbox": dict(self.active_bbox),
+            "vessel_count": len(self.vessels),
+            "updated": updated,
+            "removed": removed,
+            "cpa_alerts": self.cpa_alerts,
+            "congestion": compute_port_congestion(self.vessels),
+            "new_events": new_events,
             "attributions": self.active_attributions(),
         }
 
@@ -414,7 +507,7 @@ async def run_pelyr_stream() -> None:
                     # Step 1: Wait for the "welcome" frame
                     welcome_received = False
                     async for raw_msg in ws:
-                        frame = json.loads(raw_msg)
+                        frame = orjson.loads(raw_msg)
                         msg_type = frame.get("type")
 
                         if msg_type == "welcome":
@@ -431,7 +524,9 @@ async def run_pelyr_stream() -> None:
                             )
                             # Step 2: Immediately subscribe to active bounding box
                             await ws.send(
-                                json.dumps(build_subscribe_payload(state.active_bbox))
+                                orjson.dumps(
+                                    build_subscribe_payload(state.active_bbox)
+                                ).decode("utf-8")
                             )
                             state.connection_status = "connected"
                             state.status_detail = "Live Pelyr AIS Stream"
@@ -451,7 +546,7 @@ async def run_pelyr_stream() -> None:
 
                     # Step 3 & 4: Process position and heartbeat frames
                     async for raw_msg in ws:
-                        frame = json.loads(raw_msg)
+                        frame = orjson.loads(raw_msg)
                         msg_type = frame.get("type")
 
                         if msg_type == "position":
@@ -581,17 +676,22 @@ async def cpa_and_prune_loop() -> None:
         state.profiler.record_stage("total_tick_ms", total_ms)
 
 
-async def broadcast_snapshot() -> None:
-    """Serialize current state snapshot, record metrics, and push to /ws/ships clients."""
+async def broadcast_tick(force_snapshot: bool = False) -> None:
+    """Serialize delta (or full snapshot) once with orjson and push to /ws/ships clients."""
     t0 = time.perf_counter()
-    payload = json.dumps(state.build_snapshot(refresh_logistics=False))
-    payload_bytes = len(payload.encode("utf-8"))
+    frame = (
+        state.build_snapshot(refresh_logistics=False, sync_delta_baseline=True)
+        if force_snapshot
+        else state.build_delta(refresh_logistics=False)
+    )
+    raw_bytes = orjson.dumps(frame)
+    payload_text = raw_bytes.decode("utf-8")
 
     if state.ws_clients:
         stale_clients: list[WebSocket] = []
         for client in list(state.ws_clients):
             try:
-                await client.send_text(payload)
+                await client.send_text(payload_text)
             except Exception:
                 stale_clients.append(client)
 
@@ -600,19 +700,20 @@ async def broadcast_snapshot() -> None:
 
     broadcast_ms = (time.perf_counter() - t0) * 1000.0
     state.profiler.record_stage("broadcast_ms", broadcast_ms)
-    state.profiler.record_payload_bytes(payload_bytes)
+    state.profiler.record_payload_bytes(len(raw_bytes))
 
 
 async def broadcast_loop() -> None:
-    """Push current vessel positions and CPA alerts to /ws/ships clients every 2s."""
+    """Push delta updates to /ws/ships clients every 2s."""
     first_run = True
     while True:
         if first_run:
             first_run = False
             await asyncio.sleep(0)
+            await broadcast_tick(force_snapshot=True)
         else:
             await asyncio.sleep(BROADCAST_INTERVAL_SECONDS)
-        await broadcast_snapshot()
+            await broadcast_tick(force_snapshot=False)
 
 
 async def event_persistence_loop() -> None:
@@ -865,6 +966,8 @@ async def update_bbox(req: BBoxRequest) -> dict[str, Any]:
     state.vessels.clear()
     state.cpa_alerts.clear()
     state.events.clear()
+    state._last_broadcast_state.clear()
+    state._pending_ws_events.clear()
     state.active_licenses.clear()
 
     if MOCK_MODE:
@@ -872,12 +975,14 @@ async def update_bbox(req: BBoxRequest) -> dict[str, Any]:
         logger.info("MOCK_MODE re-seeded %d vessels in new bbox: %s", MOCK_VESSELS, new_bbox)
     elif state.pelyr_ws is not None:
         try:
-            await state.pelyr_ws.send(json.dumps(build_subscribe_payload(new_bbox)))
+            await state.pelyr_ws.send(
+                orjson.dumps(build_subscribe_payload(new_bbox)).decode("utf-8")
+            )
             logger.info("Sent updated Pelyr subscribe frame (id=%s): %s", SUBSCRIPTION_ID, new_bbox)
         except Exception as exc:
             logger.warning("Failed to send live bbox update on Pelyr WS (%s); will apply on reconnect.", exc)
 
-    await broadcast_snapshot()
+    await broadcast_tick(force_snapshot=True)
 
     return {
         "ok": True,
@@ -889,11 +994,12 @@ async def update_bbox(req: BBoxRequest) -> dict[str, Any]:
 
 @app.websocket("/ws/ships")
 async def ships_websocket(websocket: WebSocket) -> None:
-    """Stream live vessel positions and CPA proximity alerts to connected browsers."""
+    """Stream initial full snapshot then periodic delta updates to connected browsers."""
     await websocket.accept()
     state.ws_clients.add(websocket)
     try:
-        await websocket.send_text(json.dumps(state.build_snapshot()))
+        initial_payload = orjson.dumps(state.build_snapshot()).decode("utf-8")
+        await websocket.send_text(initial_payload)
         while True:
             # Keep socket open and detect client disconnect cleanly
             await websocket.receive_text()

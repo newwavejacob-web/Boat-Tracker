@@ -204,7 +204,14 @@
   const eventListEl = document.getElementById("event-list");
 
   // Application state keyed by MMSI (no full-map redraws)
+  const MAX_TRAIL_POINTS = 15;
   const vesselMarkers = new Map();
+  const liveVesselsByMmsi = new Map();
+  let liveAlerts = [];
+  let liveEvents = [];
+  let liveMeta = null;
+  let prevCpaMmsiSet = new Set();
+
   let latestVesselsByMmsi = new Map();
   let latestAlerts = [];
   let selectedMmsi = null;
@@ -224,7 +231,6 @@
   let replayRequestSeq = 0;
   let historyRange = { min_ts: 0, max_ts: 0, snapshot_count: 0 };
   let currentReplayTs = 0;
-  let lastLiveSnapshot = null;
 
   function markerStateClasses(vessel, isCpaAlert, isSelected) {
     const isException = Boolean(vessel.delay_risk);
@@ -350,73 +356,105 @@
     exceptionCountEl.classList.toggle("alert-zero", exCount === 0);
   }
 
+  function upsertVesselMarker(vessel, isCpaAlert) {
+    const mmsi = vessel.mmsi;
+    const isSelected = mmsi === selectedMmsi;
+    const rotation = resolveRotation(vessel);
+    const flags = markerStateClasses(vessel, isCpaAlert, isSelected);
+    const sogNum = typeof vessel.sog === "number" ? vessel.sog : 0;
+    const tooltipText = vessel.bol_number
+      ? `${vessel.name || mmsi} · ${vessel.bol_number} (${sogNum.toFixed(1)} kt)`
+      : `${vessel.name || mmsi} (${sogNum.toFixed(1)} kt)`;
+
+    let marker = vesselMarkers.get(mmsi);
+    if (!marker) {
+      marker = L.marker([vessel.lat, vessel.lon], {
+        icon: buildVesselIcon(vessel, isCpaAlert, isSelected),
+        riseOnHover: true,
+      });
+
+      marker.bindTooltip(tooltipText, {
+        direction: "top",
+        offset: [0, -10],
+        className: "vessel-tooltip",
+      });
+
+      marker.on("click", (ev) => {
+        L.DomEvent.stopPropagation(ev);
+        selectVessel(mmsi);
+      });
+
+      marker.addTo(map);
+      vesselMarkers.set(mmsi, marker);
+    } else {
+      marker.setLatLng([vessel.lat, vessel.lon]);
+      marker.setTooltipContent(tooltipText);
+
+      const el = marker.getElement();
+      if (el) {
+        const wrap = el.querySelector(".vessel-marker-wrap");
+        const glyph = el.querySelector(".vessel-glyph");
+        if (wrap) {
+          wrap.classList.toggle("is-alert", flags.isAlert);
+          wrap.classList.toggle("is-berthed", flags.isBerthed);
+          wrap.classList.toggle("is-anchored", flags.isAnchored);
+          wrap.classList.toggle("is-selected", flags.isSelected);
+        }
+        if (glyph) {
+          glyph.style.transform = `rotate(${rotation}deg)`;
+        }
+      }
+    }
+
+    marker.setZIndexOffset(isSelected ? 1000 : flags.isAlert ? 500 : 0);
+  }
+
+  function removeVesselMarker(mmsi) {
+    const marker = vesselMarkers.get(mmsi);
+    if (!marker) return;
+    map.removeLayer(marker);
+    vesselMarkers.delete(mmsi);
+    if (selectedMmsi === mmsi) {
+      closeTelemetryPanel();
+    }
+  }
+
   function syncVesselMarkers(vessels, cpaMmsiSet) {
     const activeMmsis = new Set();
 
     for (const vessel of vessels) {
-      const mmsi = vessel.mmsi;
-      activeMmsis.add(mmsi);
-      const isCpaAlert = cpaMmsiSet.has(mmsi);
-      const isSelected = mmsi === selectedMmsi;
-      const rotation = resolveRotation(vessel);
-      const flags = markerStateClasses(vessel, isCpaAlert, isSelected);
-      const tooltipText = vessel.bol_number
-        ? `${vessel.name} · ${vessel.bol_number} (${vessel.sog.toFixed(1)} kt)`
-        : `${vessel.name} (${vessel.sog.toFixed(1)} kt)`;
-
-      let marker = vesselMarkers.get(mmsi);
-      if (!marker) {
-        marker = L.marker([vessel.lat, vessel.lon], {
-          icon: buildVesselIcon(vessel, isCpaAlert, isSelected),
-          riseOnHover: true,
-        });
-
-        marker.bindTooltip(tooltipText, {
-          direction: "top",
-          offset: [0, -10],
-          className: "vessel-tooltip",
-        });
-
-        marker.on("click", (ev) => {
-          L.DomEvent.stopPropagation(ev);
-          selectVessel(mmsi);
-        });
-
-        marker.addTo(map);
-        vesselMarkers.set(mmsi, marker);
-      } else {
-        marker.setLatLng([vessel.lat, vessel.lon]);
-        marker.setTooltipContent(tooltipText);
-
-        const el = marker.getElement();
-        if (el) {
-          const wrap = el.querySelector(".vessel-marker-wrap");
-          const glyph = el.querySelector(".vessel-glyph");
-          if (wrap) {
-            wrap.classList.toggle("is-alert", flags.isAlert);
-            wrap.classList.toggle("is-berthed", flags.isBerthed);
-            wrap.classList.toggle("is-anchored", flags.isAnchored);
-            wrap.classList.toggle("is-selected", flags.isSelected);
-          }
-          if (glyph) {
-            glyph.style.transform = `rotate(${rotation}deg)`;
-          }
-        }
-      }
-
-      marker.setZIndexOffset(isSelected ? 1000 : flags.isAlert ? 500 : 0);
+      activeMmsis.add(vessel.mmsi);
+      upsertVesselMarker(vessel, cpaMmsiSet.has(vessel.mmsi));
     }
 
-    // Remove pruned/stale markers
-    for (const [mmsi, marker] of vesselMarkers.entries()) {
+    for (const mmsi of Array.from(vesselMarkers.keys())) {
       if (!activeMmsis.has(mmsi)) {
-        map.removeLayer(marker);
-        vesselMarkers.delete(mmsi);
-        if (selectedMmsi === mmsi) {
-          closeTelemetryPanel();
-        }
+        removeVesselMarker(mmsi);
       }
     }
+    prevCpaMmsiSet = new Set(cpaMmsiSet);
+  }
+
+  function applyDeltaMarkers(updatedMmsis, removedMmsis, cpaMmsiSet) {
+    for (const mmsi of removedMmsis) {
+      removeVesselMarker(mmsi);
+    }
+
+    const touched = new Set(updatedMmsis);
+    for (const mmsi of prevCpaMmsiSet) {
+      if (!cpaMmsiSet.has(mmsi)) touched.add(mmsi);
+    }
+    for (const mmsi of cpaMmsiSet) {
+      if (!prevCpaMmsiSet.has(mmsi)) touched.add(mmsi);
+    }
+
+    for (const mmsi of touched) {
+      const vessel = liveVesselsByMmsi.get(mmsi);
+      if (vessel) {
+        upsertVesselMarker(vessel, cpaMmsiSet.has(mmsi));
+      }
+    }
+    prevCpaMmsiSet = new Set(cpaMmsiSet);
   }
 
   function renderCpaLines(alerts) {
@@ -762,7 +800,12 @@
       map.removeLayer(marker);
     }
     vesselMarkers.clear();
-    latestVesselsByMmsi.clear();
+    liveVesselsByMmsi.clear();
+    liveAlerts = [];
+    liveEvents = [];
+    liveMeta = null;
+    prevCpaMmsiSet.clear();
+    latestVesselsByMmsi = new Map();
     latestAlerts = [];
     cpaLayerGroup.clearLayers();
     closeTelemetryPanel();
@@ -839,7 +882,6 @@
         statusDetailEl.textContent = data.detail || "Region too large; zoom in closer.";
         return false;
       }
-      lastLiveSnapshot = null;
       if (isReplayMode) {
         stopReplayPlayback();
         isReplayMode = false;
@@ -1055,8 +1097,8 @@
     replayRequestSeq += 1;
     isReplayMode = false;
     updateReplayControlsUI();
-    if (lastLiveSnapshot) {
-      handleSnapshot(lastLiveSnapshot);
+    if (liveMeta) {
+      renderFullLiveState();
     }
   }
 
@@ -1135,66 +1177,157 @@
   refreshHistoryRange();
   setInterval(refreshHistoryRange, 10000);
 
-  function handleSnapshot(snapshot) {
-    lastLiveSnapshot = snapshot;
-    if (isReplayMode) {
-      return;
+  function buildCpaMmsiSet(alerts) {
+    const set = new Set();
+    for (const alert of alerts) {
+      set.add(alert.mmsi_a);
+      set.add(alert.mmsi_b);
     }
+    return set;
+  }
 
-    const vessels = Array.isArray(snapshot.vessels) ? snapshot.vessels : [];
-    const alerts = Array.isArray(snapshot.alerts) ? snapshot.alerts : [];
+  function applyLiveMetaToHud(meta, alerts) {
+    if (!meta) return;
 
-    backendStatus = snapshot.connection_status || "reconnecting";
-    backendStatusDetail = snapshot.status_detail || "";
+    backendStatus = meta.connection_status || "reconnecting";
+    backendStatusDetail = meta.status_detail || "";
     updateConnectionHud();
 
-    if (Array.isArray(snapshot.geofences)) {
-      renderGeofences(snapshot.geofences);
+    if (Array.isArray(meta.geofences)) {
+      renderGeofences(meta.geofences);
     }
 
-    if (snapshot.congestion) {
-      updateCongestionHud(snapshot.congestion);
+    if (meta.congestion) {
+      updateCongestionHud(meta.congestion);
     }
 
-    if (snapshot.bbox) {
-      syncActiveBboxUI(snapshot.bbox);
+    if (meta.bbox) {
+      syncActiveBboxUI(meta.bbox);
       if (!hasSyncedInitialBbox) {
         hasSyncedInitialBbox = true;
-        const presetKey = matchPresetKey(snapshot.bbox);
+        const presetKey = matchPresetKey(meta.bbox);
         if (presetKey !== "port-phillip") {
-          fitMapToRegion(snapshot.bbox, PRESET_REGIONS[presetKey]);
+          fitMapToRegion(meta.bbox, PRESET_REGIONS[presetKey]);
         }
       }
     }
 
-    modeBadgeEl.classList.toggle("hidden", !snapshot.mock_mode);
-    vesselCountEl.textContent = String(snapshot.vessel_count ?? vessels.length);
+    modeBadgeEl.classList.toggle("hidden", !meta.mock_mode);
+    vesselCountEl.textContent = String(meta.vessel_count ?? liveVesselsByMmsi.size);
 
     alertCountEl.textContent = String(alerts.length);
     alertCountEl.classList.toggle("alert-active", alerts.length > 0);
     alertCountEl.classList.toggle("alert-zero", alerts.length === 0);
 
-    const attributions = Array.isArray(snapshot.attributions)
-      ? snapshot.attributions
-      : [];
+    const attributions = Array.isArray(meta.attributions) ? meta.attributions : [];
     if (attributions.length > 0) {
       aisAttributionEl.textContent = `AIS Source: ${attributions.join(" | ")}`;
-    } else if (snapshot.mock_mode) {
+    } else if (meta.mock_mode) {
       aisAttributionEl.textContent = "AIS Source: Simulated AU MEL Feed (MOCK_MODE=true)";
     }
+  }
 
-    latestVesselsByMmsi = new Map(vessels.map((v) => [v.mmsi, v]));
-    latestAlerts = alerts;
+  function renderFullLiveState() {
+    latestVesselsByMmsi = liveVesselsByMmsi;
+    latestAlerts = liveAlerts;
 
-    const cpaMmsiSet = new Set();
-    for (const alert of alerts) {
-      cpaMmsiSet.add(alert.mmsi_a);
-      cpaMmsiSet.add(alert.mmsi_b);
+    applyLiveMetaToHud(liveMeta, liveAlerts);
+    const cpaMmsiSet = buildCpaMmsiSet(liveAlerts);
+    syncVesselMarkers(liveVesselsByMmsi.values(), cpaMmsiSet);
+    renderCpaLines(liveAlerts);
+    renderMilestoneEvents(liveEvents);
+    updateReplayControlsUI();
+
+    if (selectedMmsi) {
+      renderTelemetryPanel(latestVesselsByMmsi.get(selectedMmsi) || null);
+    }
+  }
+
+  function handleSnapshot(snapshot) {
+    const vessels = Array.isArray(snapshot.vessels) ? snapshot.vessels : [];
+    liveVesselsByMmsi.clear();
+    for (const v of vessels) {
+      liveVesselsByMmsi.set(v.mmsi, v);
+    }
+    liveAlerts = Array.isArray(snapshot.cpa_alerts)
+      ? snapshot.cpa_alerts
+      : Array.isArray(snapshot.alerts)
+        ? snapshot.alerts
+        : [];
+    liveEvents = Array.isArray(snapshot.events) ? [...snapshot.events] : [];
+    liveMeta = { ...snapshot };
+
+    if (!isReplayMode) {
+      renderFullLiveState();
+    }
+  }
+
+  function handleDelta(delta) {
+    const updated = Array.isArray(delta.updated) ? delta.updated : [];
+    const removed = Array.isArray(delta.removed) ? delta.removed : [];
+    const updatedMmsis = [];
+
+    for (const v of updated) {
+      const mmsi = v.mmsi;
+      if (!mmsi) continue;
+      updatedMmsis.push(mmsi);
+      const existing = liveVesselsByMmsi.get(mmsi);
+      if (!existing) {
+        if (!Array.isArray(v.trail) && typeof v.lat === "number" && typeof v.lon === "number") {
+          v.trail = [[v.lat, v.lon]];
+        }
+        liveVesselsByMmsi.set(mmsi, v);
+      } else {
+        Object.assign(existing, v);
+        if (typeof v.lat === "number" && typeof v.lon === "number") {
+          const trail = Array.isArray(existing.trail) ? existing.trail : [];
+          const lastPt = trail[trail.length - 1];
+          if (
+            !lastPt ||
+            Math.abs(lastPt[0] - v.lat) > 1e-5 ||
+            Math.abs(lastPt[1] - v.lon) > 1e-5
+          ) {
+            trail.push([v.lat, v.lon]);
+            if (trail.length > MAX_TRAIL_POINTS) {
+              trail.splice(0, trail.length - MAX_TRAIL_POINTS);
+            }
+          }
+          existing.trail = trail;
+        }
+      }
     }
 
-    syncVesselMarkers(vessels, cpaMmsiSet);
-    renderCpaLines(alerts);
-    renderMilestoneEvents(snapshot.events);
+    for (const mmsi of removed) {
+      liveVesselsByMmsi.delete(mmsi);
+    }
+
+    liveAlerts = Array.isArray(delta.cpa_alerts)
+      ? delta.cpa_alerts
+      : Array.isArray(delta.alerts)
+        ? delta.alerts
+        : [];
+
+    if (Array.isArray(delta.new_events) && delta.new_events.length > 0) {
+      liveEvents = [...delta.new_events, ...liveEvents].slice(0, 50);
+    }
+
+    liveMeta = {
+      ...(liveMeta || {}),
+      ...delta,
+    };
+
+    if (isReplayMode) {
+      return;
+    }
+
+    latestVesselsByMmsi = liveVesselsByMmsi;
+    latestAlerts = liveAlerts;
+
+    applyLiveMetaToHud(liveMeta, liveAlerts);
+    const cpaMmsiSet = buildCpaMmsiSet(liveAlerts);
+    applyDeltaMarkers(updatedMmsis, removed, cpaMmsiSet);
+    renderCpaLines(liveAlerts);
+    renderMilestoneEvents(liveEvents);
     updateReplayControlsUI();
 
     if (selectedMmsi) {
@@ -1217,9 +1350,11 @@
         const payload = JSON.parse(event.data);
         if (payload.type === "snapshot") {
           handleSnapshot(payload);
+        } else if (payload.type === "delta") {
+          handleDelta(payload);
         }
       } catch (err) {
-        console.error("Failed to parse AIS snapshot:", err);
+        console.error("Failed to parse AIS frame:", err);
       }
     });
 
