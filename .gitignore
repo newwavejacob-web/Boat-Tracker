@@ -1,0 +1,15 @@
+# Environment & Secrets
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# macOS / Editors
+.DS_Store
+.vscode/
+.idea/
