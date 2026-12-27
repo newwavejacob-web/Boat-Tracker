@@ -9,7 +9,8 @@ A live, dark-mode maritime radar and supply-chain exception dashboard centered o
 - **Bill of Lading & Dynamic ETA Exception Engine:** Deterministically binds a mock Bill of Lading (`MEL-BOL-*`), cargo manifest, `target_berth`, and `scheduled_eta` per MMSI, calculates Haversine distance and `predicted_eta`, and flags `delay_risk` exceptions when anchorage dwell exceeds `15 min` (`1 min` in `MOCK_MODE`) or ETA slips more than `30 min`.
 - **Live EDI / Webhook Event Stream:** Emits structured JSON milestone events (`VESSEL_ENTERED_ANCHORAGE`, `DWELL_THRESHOLD_EXCEEDED`, `ETA_SLIP_DETECTED`, `VESSEL_BERTHED`) into a 50-event ring buffer pushed over `/ws/ships` and displayed in a collapsible bottom drawer.
 - **Live Pelyr AIS Stream & Dynamic Region Switching:** Connects to `wss://stream.pelyr.com/v1/stream`, supports live region switching via `POST /api/bbox` (preset ocean regions + **"Track This Area"** viewport control with area-cap protection), 2D CPA/TCPA proximity alerts (`<= 0.5 NM` within `15 min`), and 15-minute stale vessel pruning.
-- **Offline Mock Mode (`MOCK_MODE=true`):** Simulates 25 vessels in Port Phillip Bay across shipping channels, anchorage dwell/exception scenarios, and berth terminals.
+- **Offline Mock Mode & Stress-Test Scaling (`MOCK_MODE=true`, `MOCK_VESSELS`):** Simulates configurable vessel counts (default `25`, up to `5000+`) in Port Phillip Bay across shipping channels, anchorage dwell/exception scenarios, and berth terminals.
+- **Hot-Path Latency Profiler (`backend/metrics.py` & `GET /api/metrics`):** Tracks rolling 200-sample `p50`/`p95`/`p99` latencies for `cpa_ms`, `geofence_eta_ms`, `broadcast_ms`, and `total_tick_ms`, along with `updates_per_sec` and average `payload_kb`.
 
 ## Project Structure
 
@@ -19,12 +20,15 @@ boat-tracker/
 │   ├── __init__.py
 │   ├── cpa.py          # 2D CPA / TCPA proximity math
 │   ├── logistics.py    # Geofences, ray-casting, dwell, BOL manifest, ETA & events
-│   ├── main.py         # FastAPI app, Pelyr AIS client, /api/bbox, /ws/ships
-│   └── mock_ais.py     # 25-vessel AU MEL & multi-region simulator (MOCK_MODE=true)
+│   ├── main.py         # FastAPI app, Pelyr AIS client, /api/bbox, /api/metrics, /ws/ships
+│   ├── metrics.py      # Rolling p50/p95/p99 hot-path latency profiler
+│   └── mock_ais.py     # Configurable AU MEL & multi-region simulator (MOCK_MODE=true)
 ├── frontend/
 │   ├── index.html
 │   ├── styles.css
 │   └── app.js
+├── scripts/
+│   └── benchmark.py    # Headless CLI benchmark across 100, 1000, and 5000 vessels
 ├── .env.example
 ├── .gitignore
 ├── requirements.txt
@@ -67,10 +71,25 @@ boat-tracker/
 uvicorn backend.main:app --reload
 ```
 
-### Mock Mode (test UI with 25 simulated AU MEL vessels)
+### Mock Mode & Stress Testing
 
 ```bash
 MOCK_MODE=true uvicorn backend.main:app --reload
+```
+
+Stress-test with 5,000 simulated vessels and inspect live profiler metrics at `/api/metrics`:
+
+```bash
+MOCK_MODE=true MOCK_VESSELS=5000 uvicorn backend.main:app --reload
+curl http://127.0.0.1:8000/api/metrics
+```
+
+### Headless Benchmark (`scripts/benchmark.py`)
+
+Run 20 core ticks across `100`, `1000`, and `5000` vessels and print a Markdown table:
+
+```bash
+python scripts/benchmark.py
 ```
 
 Then open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser.

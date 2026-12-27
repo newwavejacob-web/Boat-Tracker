@@ -28,6 +28,7 @@ from backend.logistics import (
     compute_port_congestion,
     evaluate_vessel_logistics,
 )
+from backend.metrics import LatencyProfiler
 from backend.mock_ais import DEFAULT_BBOX, MOCK_ATTRIBUTION, MockVessel, create_mock_fleet
 
 load_dotenv()
@@ -41,6 +42,17 @@ logger = logging.getLogger("ais_tracker")
 BASE_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
 
+
+def _parse_positive_int(value: str | None, default: int) -> int:
+    if not value:
+        return default
+    try:
+        parsed = int(value.strip())
+        return parsed if parsed >= 1 else default
+    except ValueError:
+        return default
+
+
 PELYR_WS_URL = "wss://stream.pelyr.com/v1/stream"
 PELYR_API_KEY = os.getenv("PELYR_API_KEY", "").strip()
 CARTO_API_KEY = os.getenv("CARTO_API_KEY", "").strip()
@@ -50,6 +62,7 @@ MOCK_MODE = os.getenv("MOCK_MODE", "false").strip().lower() in {
     "yes",
     "on",
 }
+MOCK_VESSELS = _parse_positive_int(os.getenv("MOCK_VESSELS"), 25)
 
 SUBSCRIPTION_ID = "au-mel"
 EARTH_RADIUS_KM = 6371.0088
@@ -106,6 +119,7 @@ class TrackerState:
         self.active_bbox: dict[str, float] = dict(DEFAULT_BBOX)
         self.pelyr_ws: Any = None
         self.mock_fleet: list[MockVessel] = []
+        self.profiler = LatencyProfiler()
         self.connection_status: str = "reconnecting"
         self.status_detail: str = "Initializing stream..."
         self.ws_clients: set[WebSocket] = set()
@@ -114,10 +128,13 @@ class TrackerState:
         """Append a logistics milestone event (newest-first) to the ring buffer."""
         self.events.appendleft(event)
 
-    def reseed_mock_fleet(self, bbox: dict[str, float]) -> None:
-        """Regenerate 25 simulated vessels and initial trails inside ``bbox``."""
-        self.mock_fleet = create_mock_fleet(bbox=bbox)
+    def reseed_mock_fleet(self, bbox: dict[str, float], count: int = MOCK_VESSELS) -> None:
+        """Regenerate ``count`` simulated vessels and initial trails inside ``bbox``."""
+        self.mock_fleet = create_mock_fleet(bbox=bbox, count=count)
+        now = time.time()
         for step_idx in range(5):
+            step_ts = now - (4 - step_idx) * 15.0
+            step_iso = datetime.fromtimestamp(step_ts, tz=timezone.utc).isoformat()
             for vessel in self.mock_fleet:
                 vessel.step(15.0, bbox)
                 self.upsert_vessel(
@@ -125,44 +142,56 @@ class TrackerState:
                     initial_anchorage_age_s=vessel.initial_anchorage_age_s
                     if step_idx == 0
                     else 0.0,
-                    emit_events=True,
+                    emit_events=False,
+                    evaluate_logistics=False,
+                    now=step_ts,
+                    now_iso=step_iso,
                 )
-        self.cpa_alerts = compute_cpa_alerts(
-            self.vessels, threshold_nm=0.5, horizon_minutes=15.0
-        )
+
+        self.refresh_logistics(now_ts=now)
+
+        if count <= 500:
+            t_cpa = time.perf_counter()
+            self.cpa_alerts = compute_cpa_alerts(
+                self.vessels, threshold_nm=0.5, horizon_minutes=15.0
+            )
+            self.profiler.record_stage("cpa_ms", (time.perf_counter() - t_cpa) * 1000.0)
 
     def upsert_vessel(
         self,
         data: dict[str, Any],
         initial_anchorage_age_s: float = 0.0,
         emit_events: bool = True,
-    ) -> None:
+        evaluate_logistics: bool = True,
+        now: float | None = None,
+        now_iso: str | None = None,
+    ) -> bool:
         """Insert or update an active vessel keyed by MMSI and evaluate port logistics."""
         raw_mmsi = data.get("mmsi")
         lat = data.get("lat")
         lon = data.get("lon")
         if raw_mmsi is None or lat is None or lon is None:
-            return
+            return False
 
         try:
             mmsi = str(raw_mmsi).strip()
             lat_f = float(lat)
             lon_f = float(lon)
         except (TypeError, ValueError):
-            return
+            return False
 
         if not mmsi:
-            return
+            return False
 
         bbox = self.active_bbox
         if not (
             bbox["south"] <= lat_f <= bbox["north"]
             and bbox["west"] <= lon_f <= bbox["east"]
         ):
-            return
+            return False
 
-        now = time.time()
-        now_iso = datetime.now(timezone.utc).isoformat()
+        ts_now = now if now is not None else time.time()
+        iso_now = now_iso if now_iso is not None else datetime.now(timezone.utc).isoformat()
         existing = self.vessels.get(mmsi)
 
         sog_val = _parse_float(data.get("sog"))
@@ -199,13 +228,15 @@ class TrackerState:
                     "cog": round(cog_val, 1) if cog_val is not None else None,
                     "heading": round(heading_val, 1) if heading_val is not None else None,
                     "ship_type": ship_type,
-                    "last_updated": now_iso,
+                    "last_updated": iso_now,
                     "trail": trail,
-                    "_ts": now,
+                    "_ts": ts_now,
                 }
             )
+            if initial_anchorage_age_s > 0.0 and record.get("_anchorage_entered_ts") is None:
+                record["_anchorage_entered_ts"] = ts_now - initial_anchorage_age_s
         else:
-            seeded_start = now - max(0.0, initial_anchorage_age_s)
+            seeded_start = ts_now - max(0.0, initial_anchorage_age_s)
             record = {
                 "mmsi": mmsi,
                 "name": name,
@@ -215,9 +246,9 @@ class TrackerState:
                 "cog": round(cog_val, 1) if cog_val is not None else None,
                 "heading": round(heading_val, 1) if heading_val is not None else None,
                 "ship_type": ship_type,
-                "last_updated": now_iso,
+                "last_updated": iso_now,
                 "trail": trail,
-                "_ts": now,
+                "_ts": ts_now,
                 "_first_seen_ts": seeded_start,
             }
             if initial_anchorage_age_s > 0.0:
@@ -225,23 +256,34 @@ class TrackerState:
             self.vessels[mmsi] = record
 
         record["course"] = effective_heading(record)
-        evaluate_vessel_logistics(
-            record,
-            now_ts=now,
-            mock_mode=MOCK_MODE,
-            emit_event=self.emit_event if emit_events else None,
-        )
+        if evaluate_logistics:
+            t0 = time.perf_counter()
+            evaluate_vessel_logistics(
+                record,
+                now_ts=ts_now,
+                mock_mode=MOCK_MODE,
+                emit_event=self.emit_event if emit_events else None,
+            )
+            if not MOCK_MODE:
+                self.profiler.record_stage(
+                    "geofence_eta_ms", (time.perf_counter() - t0) * 1000.0
+                )
+        return True
 
-    def refresh_logistics(self) -> None:
-        """Advance live dwell timers, ETA exceptions, and milestone transitions."""
-        now = time.time()
+    def refresh_logistics(self, now_ts: float | None = None) -> float:
+        """Advance live dwell timers, ETA exceptions, and return elapsed ms."""
+        t0 = time.perf_counter()
+        ts = now_ts if now_ts is not None else time.time()
         for vessel in list(self.vessels.values()):
             evaluate_vessel_logistics(
                 vessel,
-                now_ts=now,
+                now_ts=ts,
                 mock_mode=MOCK_MODE,
                 emit_event=self.emit_event,
             )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.profiler.record_stage("geofence_eta_ms", elapsed_ms)
+        return elapsed_ms
 
     def prune_stale_vessels(self) -> int:
         """Remove vessels that have not reported in the last 15 minutes."""
@@ -268,9 +310,10 @@ class TrackerState:
                     seen.append(text)
         return seen
 
-    def build_snapshot(self) -> dict[str, Any]:
+    def build_snapshot(self, refresh_logistics: bool = False) -> dict[str, Any]:
         """Build JSON-serializable state payload for /ws/ships clients."""
-        self.refresh_logistics()
+        if refresh_logistics:
+            self.refresh_logistics()
         vessels_payload = [
             {k: v for k, v in vessel.items() if not k.startswith("_")}
             for vessel in self.vessels.values()
@@ -393,7 +436,8 @@ async def run_pelyr_stream() -> None:
                         if msg_type == "position":
                             data = frame.get("data")
                             if isinstance(data, dict):
-                                state.upsert_vessel(data)
+                                if state.upsert_vessel(data):
+                                    state.profiler.record_updates(1)
                                 license_id = frame.get("license") or data.get("license")
                                 if license_id:
                                     state.active_licenses.add(str(license_id))
@@ -444,10 +488,11 @@ async def run_pelyr_stream() -> None:
 
 
 async def run_mock_stream() -> None:
-    """Simulate 25 moving vessels in the active bounding box for offline testing."""
+    """Simulate ``MOCK_VESSELS`` moving vessels in the active bounding box."""
     state.connection_status = "connected"
-    state.status_detail = "Mock Mode (25 Simulated Vessels)"
-    state.reseed_mock_fleet(state.active_bbox)
+    state.status_detail = f"Mock Mode ({MOCK_VESSELS} Simulated Vessels)"
+    state.reseed_mock_fleet(state.active_bbox, count=MOCK_VESSELS)
+    state.profiler.record_updates(len(state.vessels))
 
     logger.info(
         "MOCK_MODE active: initialized %d vessels (%d initial CPA alerts).",
@@ -458,45 +503,94 @@ async def run_mock_stream() -> None:
     while True:
         await asyncio.sleep(1.5)
         bbox = state.active_bbox
+        now = time.time()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        processed = 0
         for vessel in list(state.mock_fleet):
             vessel.step(1.5, bbox)
-            state.upsert_vessel(vessel.to_position_dict())
+            if state.upsert_vessel(
+                vessel.to_position_dict(),
+                evaluate_logistics=False,
+                now=now,
+                now_iso=now_iso,
+            ):
+                processed += 1
+        state.profiler.record_updates(processed)
+        state.refresh_logistics(now_ts=now)
 
 
 async def cpa_and_prune_loop() -> None:
     """Prune stale vessels (>15 min), refresh dwell/ETA timers, and compute CPA alerts every 5s."""
+    first_run = True
     while True:
-        await asyncio.sleep(CPA_INTERVAL_SECONDS)
+        if first_run:
+            first_run = False
+            await asyncio.sleep(0.05)
+        else:
+            await asyncio.sleep(CPA_INTERVAL_SECONDS)
+
         pruned = state.prune_stale_vessels()
         if pruned:
             logger.info("Pruned %d stale vessels (>15m without update).", pruned)
-        state.refresh_logistics()
-        state.cpa_alerts = compute_cpa_alerts(
-            state.vessels, threshold_nm=0.5, horizon_minutes=15.0
+        if not MOCK_MODE:
+            state.refresh_logistics()
+
+        cpa_snapshot = {
+            mmsi: {
+                "mmsi": v["mmsi"],
+                "name": v.get("name"),
+                "lat": v["lat"],
+                "lon": v["lon"],
+                "sog": v.get("sog"),
+                "heading": v.get("heading"),
+                "cog": v.get("cog"),
+            }
+            for mmsi, v in list(state.vessels.items())
+        }
+        t0 = time.perf_counter()
+        alerts = await asyncio.to_thread(compute_cpa_alerts, cpa_snapshot, 0.5, 15.0)
+        cpa_ms = (time.perf_counter() - t0) * 1000.0
+        state.cpa_alerts = alerts
+        state.profiler.record_stage("cpa_ms", cpa_ms)
+        total_ms = (
+            state.profiler.latest("geofence_eta_ms")
+            + cpa_ms
+            + state.profiler.latest("broadcast_ms")
         )
+        state.profiler.record_stage("total_tick_ms", total_ms)
 
 
 async def broadcast_snapshot() -> None:
-    """Push current state snapshot to all connected /ws/ships clients."""
-    if not state.ws_clients:
-        return
+    """Serialize current state snapshot, record metrics, and push to /ws/ships clients."""
+    t0 = time.perf_counter()
+    payload = json.dumps(state.build_snapshot(refresh_logistics=False))
+    payload_bytes = len(payload.encode("utf-8"))
 
-    payload = json.dumps(state.build_snapshot())
-    stale_clients: list[WebSocket] = []
-    for client in list(state.ws_clients):
-        try:
-            await client.send_text(payload)
-        except Exception:
-            stale_clients.append(client)
+    if state.ws_clients:
+        stale_clients: list[WebSocket] = []
+        for client in list(state.ws_clients):
+            try:
+                await client.send_text(payload)
+            except Exception:
+                stale_clients.append(client)
 
-    for client in stale_clients:
-        state.ws_clients.discard(client)
+        for client in stale_clients:
+            state.ws_clients.discard(client)
+
+    broadcast_ms = (time.perf_counter() - t0) * 1000.0
+    state.profiler.record_stage("broadcast_ms", broadcast_ms)
+    state.profiler.record_payload_bytes(payload_bytes)
 
 
 async def broadcast_loop() -> None:
     """Push current vessel positions and CPA alerts to /ws/ships clients every 2s."""
+    first_run = True
     while True:
-        await asyncio.sleep(BROADCAST_INTERVAL_SECONDS)
+        if first_run:
+            first_run = False
+            await asyncio.sleep(0)
+        else:
+            await asyncio.sleep(BROADCAST_INTERVAL_SECONDS)
         await broadcast_snapshot()
 
 
@@ -550,6 +644,7 @@ async def health() -> dict[str, Any]:
     return {
         "ok": True,
         "mock_mode": MOCK_MODE,
+        "mock_vessels": MOCK_VESSELS if MOCK_MODE else None,
         "connection_status": state.connection_status,
         "status_detail": state.status_detail,
         "bbox": dict(state.active_bbox),
@@ -558,6 +653,12 @@ async def health() -> dict[str, Any]:
         "cpa_alerts": len(state.cpa_alerts),
         "events": len(state.events),
     }
+
+
+@app.get("/api/metrics")
+async def get_metrics() -> dict[str, Any]:
+    """Return rolling hot-path latency percentiles, payload size, and update throughput."""
+    return state.profiler.snapshot(vessel_count=len(state.vessels))
 
 
 @app.post("/api/bbox")
@@ -603,8 +704,8 @@ async def update_bbox(req: BBoxRequest) -> dict[str, Any]:
     state.active_licenses.clear()
 
     if MOCK_MODE:
-        state.reseed_mock_fleet(new_bbox)
-        logger.info("MOCK_MODE re-seeded 25 vessels in new bbox: %s", new_bbox)
+        state.reseed_mock_fleet(new_bbox, count=MOCK_VESSELS)
+        logger.info("MOCK_MODE re-seeded %d vessels in new bbox: %s", MOCK_VESSELS, new_bbox)
     elif state.pelyr_ws is not None:
         try:
             await state.pelyr_ws.send(json.dumps(build_subscribe_payload(new_bbox)))

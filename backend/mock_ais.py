@@ -314,16 +314,91 @@ def _create_melbourne_fleet(seed: int = 42) -> list[MockVessel]:
     return fleet
 
 
+EXTRA_SHIP_TYPES: tuple[str, ...] = (
+    "Container",
+    "Tanker",
+    "Bulk Carrier",
+    "Ro/Ro Vehicle Carrier",
+    "General Cargo",
+    "Reefer",
+    "Tug",
+)
+
+
 def create_mock_fleet(
     bbox: dict[str, float] | None = None,
+    count: int = 25,
     seed: int = 42,
 ) -> list[MockVessel]:
-    """Create 25 simulated vessels inside ``bbox``."""
+    """Create ``count`` simulated vessels inside ``bbox``."""
+    target_count = max(1, int(count))
     box = bbox or DEFAULT_BBOX
-    if _is_port_melbourne_region(box):
-        return _create_melbourne_fleet(seed=seed)
-
     rng = random.Random(seed)
+
+    if _is_port_melbourne_region(box):
+        fleet = _create_melbourne_fleet(seed=seed)
+        if target_count <= len(fleet):
+            return fleet[:target_count]
+
+        anchorage_box = (-37.970, 144.845, -37.895, 144.930)
+        for idx in range(len(fleet), target_count):
+            mmsi = f"509{idx:06d}"
+            ship_type = EXTRA_SHIP_TYPES[idx % len(EXTRA_SHIP_TYPES)]
+            name = f"AU MEL {ship_type.split()[0].upper()} {idx}"
+            bucket = idx % 20  # 3/20 (15%) anchored, 2/20 (10%) berthed, 15/20 (75%) transit
+
+            if bucket < 3:
+                # Dwelling in Outer Anchorage
+                fleet.append(
+                    MockVessel(
+                        mmsi=mmsi,
+                        name=name,
+                        ship_type=ship_type,
+                        lat=rng.uniform(-37.968, -37.898),
+                        lon=rng.uniform(144.848, 144.928),
+                        sog=rng.uniform(0.0, 0.7),
+                        heading=rng.uniform(0.0, 359.9),
+                        turn_rate=rng.uniform(-0.3, 0.3),
+                        initial_anchorage_age_s=rng.uniform(30.0, 260.0),
+                        stay_box=anchorage_box,
+                    )
+                )
+            elif bucket < 5:
+                # Berthed at assigned Port of Melbourne terminal
+                berth = deterministic_berth_for_mmsi(mmsi)
+                if berth == "Webb Dock East":
+                    lat = rng.uniform(-37.846, -37.836)
+                    lon = rng.uniform(144.902, 144.916)
+                else:
+                    lat = rng.uniform(-37.820, -37.807)
+                    lon = rng.uniform(144.910, 144.924)
+                fleet.append(
+                    MockVessel(
+                        mmsi=mmsi,
+                        name=name,
+                        ship_type=ship_type,
+                        lat=lat,
+                        lon=lon,
+                        sog=0.0,
+                        heading=rng.choice((352.0, 15.0, 172.0)),
+                    )
+                )
+            else:
+                # Transiting Port Phillip Bay shipping channels
+                fleet.append(
+                    MockVessel(
+                        mmsi=mmsi,
+                        name=name,
+                        ship_type=ship_type,
+                        lat=rng.uniform(-38.36, -37.86),
+                        lon=rng.uniform(144.48, 145.02),
+                        sog=rng.uniform(7.5, 20.0),
+                        heading=rng.uniform(0.0, 359.9),
+                        turn_rate=rng.uniform(-0.18, 0.18),
+                    )
+                )
+        return fleet
+
     fleet: list[MockVessel] = []
 
     west = float(box["west"])
@@ -406,7 +481,7 @@ def create_mock_fleet(
         (0.22, 0.30),
     ]
 
-    for idx in range(4, len(VESSEL_TEMPLATES)):
+    for idx in range(4, min(target_count, len(VESSEL_TEMPLATES))):
         mmsi, name, ship_type = VESSEL_TEMPLATES[idx]
         lat_off, lon_off = sector_offsets[idx % len(sector_offsets)]
         base_lat = center_lat + lat_off * height
@@ -429,4 +504,19 @@ def create_mock_fleet(
             )
         )
 
-    return fleet
+    for idx in range(len(fleet), target_count):
+        ship_type = EXTRA_SHIP_TYPES[idx % len(EXTRA_SHIP_TYPES)]
+        fleet.append(
+            MockVessel(
+                mmsi=f"509{idx:06d}",
+                name=f"VESSEL {idx}",
+                ship_type=ship_type,
+                lat=rng.uniform(min_lat, max_lat),
+                lon=rng.uniform(min_lon, max_lon),
+                sog=rng.uniform(6.0, 20.0),
+                heading=rng.uniform(0.0, 359.9),
+                turn_rate=rng.uniform(-0.18, 0.18),
+            )
+        )
+
+    return fleet[:target_count]
