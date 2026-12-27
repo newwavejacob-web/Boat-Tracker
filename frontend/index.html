@@ -199,25 +199,60 @@
     </div>
   </aside>
 
-  <!-- Collapsible Bottom Milestone Event Drawer (EDI / Webhook Simulator) -->
-  <section id="event-drawer" class="event-drawer glass" aria-label="Live EDI and Webhook Event Stream">
-    <div class="drawer-header" id="drawer-toggle-bar" role="button" tabindex="0" aria-expanded="true">
-      <div class="drawer-title-group">
-        <span class="webhook-live-dot" aria-hidden="true"></span>
-        <span class="drawer-title">Live EDI / Webhook Event Stream</span>
-        <span id="event-count-badge" class="event-count-badge mono">0</span>
-        <span class="webhook-ok-pill mono">200 OK</span>
+  <!-- Bottom Dock: Live/Replay Time Scrubber above Collapsible Milestone Event Drawer -->
+  <div class="bottom-dock">
+    <div id="replay-bar" class="replay-bar glass" aria-label="Live and historical replay scrubber">
+      <div class="mode-switch" role="group" aria-label="Stream mode toggle">
+        <button id="mode-live-btn" class="mode-opt is-live active" type="button">
+          <span class="mode-dot" aria-hidden="true"></span>
+          <span>LIVE</span>
+        </button>
+        <button id="mode-replay-btn" class="mode-opt is-replay" type="button">
+          <span class="mode-dot" aria-hidden="true"></span>
+          <span>REPLAY</span>
+        </button>
       </div>
-      <button id="drawer-toggle-btn" class="drawer-toggle-btn" type="button" aria-label="Toggle event stream drawer">
-        &#9662;
+
+      <button id="replay-play-btn" class="replay-play-btn" type="button" aria-label="Play historical replay" disabled>
+        &#9654;
       </button>
-    </div>
-    <div id="event-stream-body" class="drawer-body">
-      <div id="event-list" class="event-list">
-        <div class="event-empty">Awaiting vessel geofence or ETA milestone events...</div>
+
+      <div class="replay-slider-wrap">
+        <input
+          id="replay-slider"
+          class="replay-slider"
+          type="range"
+          min="0"
+          max="1000"
+          step="1"
+          value="1000"
+          aria-label="Historical replay timestamp"
+          disabled
+        />
       </div>
+
+      <span id="replay-time-label" class="replay-time-label mono">--:--:-- AEDT</span>
     </div>
-  </section>
+
+    <section id="event-drawer" class="event-drawer glass" aria-label="Live EDI and Webhook Event Stream">
+      <div class="drawer-header" id="drawer-toggle-bar" role="button" tabindex="0" aria-expanded="true">
+        <div class="drawer-title-group">
+          <span class="webhook-live-dot" aria-hidden="true"></span>
+          <span class="drawer-title">Live EDI / Webhook Event Stream</span>
+          <span id="event-count-badge" class="event-count-badge mono">0</span>
+          <span class="webhook-ok-pill mono">200 OK</span>
+        </div>
+        <button id="drawer-toggle-btn" class="drawer-toggle-btn" type="button" aria-label="Toggle event stream drawer">
+          &#9662;
+        </button>
+      </div>
+      <div id="event-stream-body" class="drawer-body">
+        <div id="event-list" class="event-list">
+          <div class="event-empty">Awaiting vessel geofence or ETA milestone events...</div>
+        </div>
+      </div>
+    </section>
+  </div>
 
   <!-- Subtle Attribution Footer -->
   <footer class="map-footer glass" aria-label="AIS source attribution">

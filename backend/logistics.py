@@ -360,20 +360,23 @@ def evaluate_vessel_logistics(
     vessel["_prev_zone"] = new_zone
 
 
-def compute_port_congestion(vessels: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Compute Port of Melbourne congestion KPIs across all tracked vessels."""
+def compute_port_congestion(vessels: dict[str, dict[str, Any]] | list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute Port of Melbourne congestion KPIs across active or historical vessels."""
     anchored_dwells: list[float] = []
     berthed_count = 0
     in_transit_count = 0
     exception_count = 0
 
-    for vessel in vessels.values():
+    iterable = vessels.values() if isinstance(vessels, dict) else vessels
+    for vessel in iterable:
         zone = vessel.get("zone")
+        dwell_val = float(vessel.get("dwell_minutes") or 0.0)
         if zone == "ANCHORAGE" and (
             vessel.get("_anchorage_entered_ts") is not None
+            or dwell_val > 0.0
             or float(vessel.get("sog") or 0.0) < ANCHORAGE_MAX_SOG_KNOTS
         ):
-            anchored_dwells.append(float(vessel.get("dwell_minutes") or 0.0))
+            anchored_dwells.append(dwell_val)
         elif zone == "BERTH":
             berthed_count += 1
         else:
@@ -401,4 +404,85 @@ def compute_port_congestion(vessels: dict[str, dict[str, Any]]) -> dict[str, Any
         "avg_dwell_minutes": avg_dwell,
         "exception_count": exception_count,
         "congestion_level": congestion_level,
+    }
+
+
+def reconstruct_historical_vessel(
+    row: dict[str, Any],
+    snapshot_ts: float,
+    mock_mode: bool,
+    metadata_lookup: dict[str, tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Reconstruct full vessel telemetry & manifest from a stored SQLite snapshot row."""
+    mmsi = str(row["mmsi"])
+    lat = float(row["lat"])
+    lon = float(row["lon"])
+    sog = float(row.get("sog") or 0.0)
+    heading = float(row["heading"]) if row.get("heading") is not None else None
+    zone = str(row.get("zone") or "IN_TRANSIT")
+    dwell_minutes = float(row.get("dwell_minutes") or 0.0)
+    delay_risk = bool(row.get("delay_risk"))
+
+    name = f"VESSEL {mmsi}"
+    ship_type = "Vessel"
+    if metadata_lookup and mmsi in metadata_lookup:
+        name, ship_type = metadata_lookup[mmsi]
+
+    _, geofence_name = classify_zone(lat, lon)
+    manifest = generate_manifest(
+        mmsi=mmsi,
+        first_seen_ts=snapshot_ts,
+        lat=lat,
+        lon=lon,
+        zone=zone,
+        geofence_name=geofence_name,
+    )
+    berth_lat, berth_lon = BERTH_TARGETS[manifest["target_berth"]]
+    dist_nm = round(haversine_nm(lat, lon, berth_lat, berth_lon), 2)
+
+    if zone == "BERTH":
+        predicted_eta_ts = snapshot_ts
+    else:
+        predicted_eta_ts = snapshot_ts + (dist_nm / max(sog, 1.0)) * 3600.0
+
+    eta_slip = max(0.0, (predicted_eta_ts - float(manifest["_scheduled_eta_ts"])) / 60.0)
+    delay_minutes = (
+        max(1, int(round(max(eta_slip, dwell_minutes)))) if delay_risk else 0
+    )
+    delay_reason = None
+    if delay_risk:
+        dwell_limit = DWELL_THRESHOLD_MOCK_MIN if mock_mode else DWELL_THRESHOLD_LIVE_MIN
+        if zone == "ANCHORAGE" and dwell_minutes > dwell_limit:
+            delay_reason = (
+                f"Recorded anchorage dwell {dwell_minutes:.1f}m — Berth slot & drayage impacted"
+            )
+        else:
+            delay_reason = (
+                f"Recorded ETA slip +{delay_minutes}m — Drayage & customs clearance impacted"
+            )
+
+    return {
+        "mmsi": mmsi,
+        "name": name,
+        "ship_type": ship_type,
+        "lat": round(lat, 6),
+        "lon": round(lon, 6),
+        "sog": round(sog, 2),
+        "cog": heading,
+        "heading": heading,
+        "course": heading,
+        "zone": zone,
+        "geofence_name": geofence_name,
+        "dwell_minutes": round(dwell_minutes, 1),
+        "bol_number": manifest["bol_number"],
+        "cargo_summary": manifest["cargo_summary"],
+        "target_berth": manifest["target_berth"],
+        "distance_to_berth_nm": dist_nm,
+        "scheduled_eta": manifest["scheduled_eta"],
+        "predicted_eta": _iso_from_ts(predicted_eta_ts),
+        "delay_risk": delay_risk,
+        "delay_minutes": delay_minutes,
+        "delay_reason": delay_reason,
+        "last_updated": _iso_from_ts(snapshot_ts),
+        "trail": [],
     }

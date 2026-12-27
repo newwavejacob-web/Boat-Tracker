@@ -1,6 +1,9 @@
 # Environment & Secrets
 .env
 
+# Local SQLite Persistence
+data/
+
 # Python
 __pycache__/
 *.py[cod]

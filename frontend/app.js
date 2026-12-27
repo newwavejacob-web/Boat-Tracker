@@ -191,7 +191,13 @@
   const vesselCpaBox = document.getElementById("vessel-cpa-box");
   const vesselCpaList = document.getElementById("vessel-cpa-list");
 
-  // DOM references — Collapsible Milestone Event Drawer
+  // DOM references — Collapsible Milestone Event Drawer & Replay Scrubber
+  const replayBar = document.getElementById("replay-bar");
+  const modeLiveBtn = document.getElementById("mode-live-btn");
+  const modeReplayBtn = document.getElementById("mode-replay-btn");
+  const replayPlayBtn = document.getElementById("replay-play-btn");
+  const replaySlider = document.getElementById("replay-slider");
+  const replayTimeLabel = document.getElementById("replay-time-label");
   const eventDrawer = document.getElementById("event-drawer");
   const drawerToggleBar = document.getElementById("drawer-toggle-bar");
   const eventCountBadgeEl = document.getElementById("event-count-badge");
@@ -209,6 +215,16 @@
   let isUpdatingBbox = false;
   let hasSyncedInitialBbox = false;
   let lastRenderedEventsSignature = "";
+
+  // Replay scrubber state
+  let isReplayMode = false;
+  let isReplayPlaying = false;
+  let replayPlayTimer = null;
+  let replayDebounceTimer = null;
+  let replayRequestSeq = 0;
+  let historyRange = { min_ts: 0, max_ts: 0, snapshot_count: 0 };
+  let currentReplayTs = 0;
+  let lastLiveSnapshot = null;
 
   function markerStateClasses(vessel, isCpaAlert, isSelected) {
     const isException = Boolean(vessel.delay_risk);
@@ -823,6 +839,12 @@
         statusDetailEl.textContent = data.detail || "Region too large; zoom in closer.";
         return false;
       }
+      lastLiveSnapshot = null;
+      if (isReplayMode) {
+        stopReplayPlayback();
+        isReplayMode = false;
+        updateReplayControlsUI();
+      }
       clearAllVesselsUI();
       syncActiveBboxUI(data.bbox || bbox);
       hideTrackAreaButton();
@@ -887,7 +909,238 @@
     applyBoundingBox(bbox);
   });
 
+  function formatMelbourneTime(unixSeconds) {
+    if (!unixSeconds || Number.isNaN(unixSeconds)) return "--:--:-- AEDT";
+    const date = new Date(unixSeconds * 1000);
+    return date.toLocaleTimeString("en-AU", {
+      timeZone: "Australia/Melbourne",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+      timeZoneName: "short",
+    });
+  }
+
+  function sliderValueToTs(sliderVal) {
+    if (!historyRange.snapshot_count || historyRange.max_ts <= historyRange.min_ts) {
+      return historyRange.max_ts || 0;
+    }
+    const frac = Math.max(0, Math.min(1, Number(sliderVal) / 1000));
+    return historyRange.min_ts + frac * (historyRange.max_ts - historyRange.min_ts);
+  }
+
+  function tsToSliderValue(ts) {
+    if (!historyRange.snapshot_count || historyRange.max_ts <= historyRange.min_ts) {
+      return 1000;
+    }
+    const frac = (ts - historyRange.min_ts) / (historyRange.max_ts - historyRange.min_ts);
+    return Math.round(Math.max(0, Math.min(1, frac)) * 1000);
+  }
+
+  function updateReplayControlsUI() {
+    modeLiveBtn.classList.toggle("active", !isReplayMode);
+    modeReplayBtn.classList.toggle("active", isReplayMode);
+    replayBar.classList.toggle("in-replay", isReplayMode);
+    replayPlayBtn.innerHTML = isReplayPlaying ? "&#10074;&#10074;" : "&#9654;";
+    replayPlayBtn.setAttribute(
+      "aria-label",
+      isReplayPlaying ? "Pause historical replay" : "Play historical replay"
+    );
+
+    const hasHistory = historyRange.snapshot_count > 0 && historyRange.max_ts > 0;
+    replaySlider.disabled = !hasHistory;
+    replayPlayBtn.disabled = !hasHistory;
+    modeReplayBtn.disabled = !hasHistory;
+
+    if (isReplayMode) {
+      replayTimeLabel.textContent = formatMelbourneTime(currentReplayTs);
+    } else if (hasHistory) {
+      replaySlider.value = "1000";
+      replayTimeLabel.textContent = formatMelbourneTime(Date.now() / 1000);
+    } else {
+      replayTimeLabel.textContent = "Buffering...";
+    }
+  }
+
+  async function refreshHistoryRange() {
+    try {
+      const resp = await fetch("/api/history/range");
+      if (!resp.ok) return;
+      const data = await resp.json();
+      historyRange = {
+        min_ts: Number(data.min_ts || 0),
+        max_ts: Number(data.max_ts || 0),
+        snapshot_count: Number(data.snapshot_count || 0),
+      };
+      if (!isReplayMode) {
+        currentReplayTs = historyRange.max_ts;
+      } else if (currentReplayTs < historyRange.min_ts) {
+        currentReplayTs = historyRange.min_ts;
+      }
+      updateReplayControlsUI();
+    } catch (err) {
+      console.warn("Failed to refresh history range:", err);
+    }
+  }
+
+  function applyHistoricalSnapshot(data) {
+    const vessels = Array.isArray(data.vessels) ? data.vessels : [];
+    latestVesselsByMmsi = new Map(vessels.map((v) => [v.mmsi, v]));
+    latestAlerts = [];
+
+    if (data.congestion) {
+      updateCongestionHud(data.congestion);
+    }
+    vesselCountEl.textContent = String(data.vessel_count ?? vessels.length);
+    alertCountEl.textContent = "0";
+    alertCountEl.classList.remove("alert-active");
+    alertCountEl.classList.add("alert-zero");
+
+    syncVesselMarkers(vessels, new Set());
+    renderCpaLines([]);
+    statusDetailEl.textContent = `Replay · ${formatMelbourneTime(data.ts)}`;
+
+    if (selectedMmsi) {
+      renderTelemetryPanel(latestVesselsByMmsi.get(selectedMmsi) || null);
+    }
+  }
+
+  async function fetchHistoricalSnapshot(targetTs) {
+    const reqId = ++replayRequestSeq;
+    try {
+      const resp = await fetch(
+        `/api/history/snapshot?ts=${encodeURIComponent(targetTs.toFixed(3))}`
+      );
+      if (!resp.ok || reqId !== replayRequestSeq || !isReplayMode) {
+        return;
+      }
+      const data = await resp.json();
+      if (reqId !== replayRequestSeq || !isReplayMode) {
+        return;
+      }
+      applyHistoricalSnapshot(data);
+    } catch (err) {
+      console.warn("Failed to fetch historical snapshot:", err);
+    }
+  }
+
+  function stopReplayPlayback() {
+    isReplayPlaying = false;
+    if (replayPlayTimer !== null) {
+      clearInterval(replayPlayTimer);
+      replayPlayTimer = null;
+    }
+    updateReplayControlsUI();
+  }
+
+  function enterReplayMode(targetTs) {
+    if (!historyRange.snapshot_count) return;
+    isReplayMode = true;
+    currentReplayTs = Math.max(
+      historyRange.min_ts,
+      Math.min(historyRange.max_ts, targetTs ?? historyRange.max_ts)
+    );
+    replaySlider.value = String(tsToSliderValue(currentReplayTs));
+    updateReplayControlsUI();
+    fetchHistoricalSnapshot(currentReplayTs);
+  }
+
+  function exitReplayMode() {
+    stopReplayPlayback();
+    if (replayDebounceTimer !== null) {
+      clearTimeout(replayDebounceTimer);
+      replayDebounceTimer = null;
+    }
+    replayRequestSeq += 1;
+    isReplayMode = false;
+    updateReplayControlsUI();
+    if (lastLiveSnapshot) {
+      handleSnapshot(lastLiveSnapshot);
+    }
+  }
+
+  function startReplayPlayback() {
+    if (!historyRange.snapshot_count) return;
+    if (!isReplayMode) {
+      const startAt =
+        historyRange.max_ts > historyRange.min_ts
+          ? historyRange.min_ts
+          : historyRange.max_ts;
+      enterReplayMode(startAt);
+    } else if (currentReplayTs >= historyRange.max_ts) {
+      currentReplayTs = historyRange.min_ts;
+      replaySlider.value = "0";
+    }
+
+    stopReplayPlayback();
+    isReplayPlaying = true;
+    updateReplayControlsUI();
+
+    const span = Math.max(1, historyRange.max_ts - historyRange.min_ts);
+    const stepSeconds = Math.max(2, span / 40);
+
+    replayPlayTimer = setInterval(() => {
+      if (!isReplayMode || !isReplayPlaying) return;
+      currentReplayTs = Math.min(historyRange.max_ts, currentReplayTs + stepSeconds);
+      replaySlider.value = String(tsToSliderValue(currentReplayTs));
+      updateReplayControlsUI();
+      fetchHistoricalSnapshot(currentReplayTs);
+
+      if (currentReplayTs >= historyRange.max_ts) {
+        stopReplayPlayback();
+      }
+    }, 500);
+  }
+
+  modeLiveBtn.addEventListener("click", () => {
+    if (isReplayMode) {
+      exitReplayMode();
+    }
+  });
+
+  modeReplayBtn.addEventListener("click", async () => {
+    await refreshHistoryRange();
+    if (!isReplayMode && historyRange.snapshot_count > 0) {
+      enterReplayMode(historyRange.max_ts);
+    }
+  });
+
+  replayPlayBtn.addEventListener("click", () => {
+    if (isReplayPlaying) {
+      stopReplayPlayback();
+    } else {
+      startReplayPlayback();
+    }
+  });
+
+  replaySlider.addEventListener("input", () => {
+    if (!historyRange.snapshot_count) return;
+    if (isReplayPlaying) {
+      stopReplayPlayback();
+    }
+    const targetTs = sliderValueToTs(replaySlider.value);
+    isReplayMode = true;
+    currentReplayTs = targetTs;
+    updateReplayControlsUI();
+
+    if (replayDebounceTimer !== null) {
+      clearTimeout(replayDebounceTimer);
+    }
+    replayDebounceTimer = setTimeout(() => {
+      fetchHistoricalSnapshot(currentReplayTs);
+    }, 150);
+  });
+
+  refreshHistoryRange();
+  setInterval(refreshHistoryRange, 10000);
+
   function handleSnapshot(snapshot) {
+    lastLiveSnapshot = snapshot;
+    if (isReplayMode) {
+      return;
+    }
+
     const vessels = Array.isArray(snapshot.vessels) ? snapshot.vessels : [];
     const alerts = Array.isArray(snapshot.alerts) ? snapshot.alerts : [];
 
@@ -942,6 +1195,7 @@
     syncVesselMarkers(vessels, cpaMmsiSet);
     renderCpaLines(alerts);
     renderMilestoneEvents(snapshot.events);
+    updateReplayControlsUI();
 
     if (selectedMmsi) {
       renderTelemetryPanel(latestVesselsByMmsi.get(selectedMmsi) || null);

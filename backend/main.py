@@ -23,13 +23,21 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from backend.cpa import compute_cpa_alerts, effective_heading
+from backend.db import TrackerDB
 from backend.logistics import (
     PORT_GEOFENCES,
     compute_port_congestion,
     evaluate_vessel_logistics,
+    reconstruct_historical_vessel,
 )
 from backend.metrics import LatencyProfiler
-from backend.mock_ais import DEFAULT_BBOX, MOCK_ATTRIBUTION, MockVessel, create_mock_fleet
+from backend.mock_ais import (
+    DEFAULT_BBOX,
+    MOCK_ATTRIBUTION,
+    VESSEL_TEMPLATES,
+    MockVessel,
+    create_mock_fleet,
+)
 
 load_dotenv()
 
@@ -77,6 +85,8 @@ MAX_TRAIL_POINTS = 15
 MAX_MILESTONE_EVENTS = 50
 CPA_INTERVAL_SECONDS = 5.0
 BROADCAST_INTERVAL_SECONDS = 2.0
+SNAPSHOT_PERSIST_INTERVAL_SECONDS = 5.0 if MOCK_MODE else 30.0
+RETENTION_CLEANUP_INTERVAL_SECONDS = 10 * 60.0  # 10 minutes
 
 
 def build_subscribe_payload(bbox: dict[str, float]) -> dict[str, Any]:
@@ -120,13 +130,23 @@ class TrackerState:
         self.pelyr_ws: Any = None
         self.mock_fleet: list[MockVessel] = []
         self.profiler = LatencyProfiler()
+        self.db: TrackerDB | None = None
+        self.vessel_meta: dict[str, tuple[str, str]] = {
+            mmsi: (name, ship_type) for mmsi, name, ship_type in VESSEL_TEMPLATES
+        }
+        self.pending_db_events: list[dict[str, Any]] = []
+        self._event_flush_signal: asyncio.Event | None = None
         self.connection_status: str = "reconnecting"
         self.status_detail: str = "Initializing stream..."
         self.ws_clients: set[WebSocket] = set()
 
     def emit_event(self, event: dict[str, Any]) -> None:
-        """Append a logistics milestone event (newest-first) to the ring buffer."""
+        """Append a milestone event (newest-first) and queue immediate SQLite persistence."""
         self.events.appendleft(event)
+        if self.db is not None:
+            self.pending_db_events.append(event)
+            if self._event_flush_signal is not None:
+                self._event_flush_signal.set()
 
     def reseed_mock_fleet(self, bbox: dict[str, float], count: int = MOCK_VESSELS) -> None:
         """Regenerate ``count`` simulated vessels and initial trails inside ``bbox``."""
@@ -256,6 +276,7 @@ class TrackerState:
             self.vessels[mmsi] = record
 
         record["course"] = effective_heading(record)
+        self.vessel_meta[mmsi] = (name, ship_type)
         if evaluate_logistics:
             t0 = time.perf_counter()
             evaluate_vessel_logistics(
@@ -594,14 +615,101 @@ async def broadcast_loop() -> None:
         await broadcast_snapshot()
 
 
+async def event_persistence_loop() -> None:
+    """Persist queued milestone events immediately to SQLite as they fire."""
+    while True:
+        if state._event_flush_signal is None:
+            await asyncio.sleep(0.1)
+            continue
+
+        if not state.pending_db_events:
+            state._event_flush_signal.clear()
+            if not state.pending_db_events:
+                await state._event_flush_signal.wait()
+
+        batch = state.pending_db_events[:]
+        state.pending_db_events.clear()
+        if batch and state.db is not None:
+            try:
+                await asyncio.to_thread(state.db.insert_milestone_events, batch)
+            except Exception as exc:
+                logger.warning("Failed to persist %d milestone events: %s", len(batch), exc)
+
+
+async def snapshot_persistence_loop() -> None:
+    """Batch-insert active vessel positions into SQLite once every 30s (5s in MOCK_MODE)."""
+    first_run = True
+    while True:
+        if first_run:
+            first_run = False
+            await asyncio.sleep(0.4 if MOCK_MODE else 5.0)
+        else:
+            await asyncio.sleep(SNAPSHOT_PERSIST_INTERVAL_SECONDS)
+
+        if state.db is None or not state.vessels:
+            continue
+
+        snap_ts = round(time.time(), 3)
+        vessels_copy = [dict(v) for v in list(state.vessels.values())]
+        try:
+            inserted = await asyncio.to_thread(
+                state.db.insert_vessel_snapshots, snap_ts, vessels_copy
+            )
+            logger.debug("Persisted %d vessel snapshot rows at ts=%.3f", inserted, snap_ts)
+        except Exception as exc:
+            logger.warning("Failed to persist vessel snapshot batch: %s", exc)
+
+
+async def retention_cleanup_loop() -> None:
+    """Delete persisted rows older than 24 hours every 10 minutes."""
+    while True:
+        await asyncio.sleep(RETENTION_CLEANUP_INTERVAL_SECONDS)
+        if state.db is None:
+            continue
+        try:
+            del_events, del_snaps = await asyncio.to_thread(state.db.cleanup_old_records)
+            if del_events or del_snaps:
+                logger.info(
+                    "SQLite retention cleanup removed %d events and %d snapshot rows (>24h).",
+                    del_events,
+                    del_snaps,
+                )
+        except Exception as exc:
+            logger.warning("SQLite retention cleanup failed: %s", exc)
+
+
+def _get_db() -> TrackerDB:
+    """Return active TrackerDB, initializing lazily if accessed outside lifespan."""
+    if state.db is None:
+        db = TrackerDB()
+        db.init()
+        state.db = db
+    return state.db
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    """Manage background tasks for AIS ingestion, CPA analysis, and WebSocket push."""
+    """Initialize SQLite WAL DB, hydrate events, and manage background tasks."""
+    db = TrackerDB()
+    db.init()
+    db.cleanup_old_records()
+    state.db = db
+    state._event_flush_signal = asyncio.Event()
+
+    persisted_events = db.get_recent_events(limit=MAX_MILESTONE_EVENTS)
+    if persisted_events:
+        state.events.clear()
+        state.events.extend(persisted_events)
+        logger.info("Hydrated %d milestone events from SQLite.", len(persisted_events))
+
     stream_coro = run_mock_stream() if MOCK_MODE else run_pelyr_stream()
     tasks = [
+        asyncio.create_task(event_persistence_loop(), name="db_event_writer"),
         asyncio.create_task(stream_coro, name="ais_stream"),
         asyncio.create_task(cpa_and_prune_loop(), name="cpa_prune"),
         asyncio.create_task(broadcast_loop(), name="ws_broadcast"),
+        asyncio.create_task(snapshot_persistence_loop(), name="db_snapshot_writer"),
+        asyncio.create_task(retention_cleanup_loop(), name="db_retention"),
     ]
     try:
         yield
@@ -611,6 +719,12 @@ async def lifespan(_: FastAPI):
         for task in tasks:
             with suppress(asyncio.CancelledError):
                 await task
+        if state.pending_db_events and state.db is not None:
+            with suppress(Exception):
+                state.db.insert_milestone_events(state.pending_db_events)
+            state.pending_db_events.clear()
+        db.close()
+        state.db = None
 
 
 app = FastAPI(
@@ -659,6 +773,56 @@ async def health() -> dict[str, Any]:
 async def get_metrics() -> dict[str, Any]:
     """Return rolling hot-path latency percentiles, payload size, and update throughput."""
     return state.profiler.snapshot(vessel_count=len(state.vessels))
+
+
+@app.get("/api/history/range")
+async def history_range() -> dict[str, Any]:
+    """Return min/max persisted snapshot timestamps and snapshot count."""
+    db = _get_db()
+    return await asyncio.to_thread(db.get_history_range)
+
+
+@app.get("/api/history/snapshot")
+async def history_snapshot(ts: float | None = None) -> dict[str, Any]:
+    """Return all vessels and reconstructed port congestion at the snapshot nearest ``ts``."""
+    db = _get_db()
+    result = await asyncio.to_thread(db.get_nearest_snapshot, ts)
+    if result is None:
+        raise HTTPException(
+            status_code=404,
+            detail="No historical vessel snapshots recorded yet.",
+        )
+
+    snap_ts = float(result["ts"])
+    meta_copy = dict(state.vessel_meta)
+    vessels = [
+        reconstruct_historical_vessel(
+            row=row,
+            snapshot_ts=snap_ts,
+            mock_mode=MOCK_MODE,
+            metadata_lookup=meta_copy,
+        )
+        for row in result["rows"]
+    ]
+    return {
+        "ts": snap_ts,
+        "requested_ts": ts if ts is not None else snap_ts,
+        "vessel_count": len(vessels),
+        "congestion": compute_port_congestion(vessels),
+        "vessels": vessels,
+    }
+
+
+@app.get("/api/events")
+async def list_events(limit: int = 50) -> dict[str, Any]:
+    """Return recent persisted milestone events from SQLite."""
+    db = _get_db()
+    capped = max(1, min(limit, 200))
+    events = await asyncio.to_thread(db.get_recent_events, capped)
+    return {
+        "count": len(events),
+        "events": events,
+    }
 
 
 @app.post("/api/bbox")
