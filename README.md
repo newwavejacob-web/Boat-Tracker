@@ -8,7 +8,7 @@ A live, dark-mode maritime radar and supply-chain exception dashboard centered o
 - **Dwell-Time & Port Congestion Index:** Tracks live `anchorage_entered_at` and `dwell_minutes` when vessels sit inside the Outer Anchorage below `1.5` knots, computing live `anchored_count`, `berthed_count`, `avg_dwell_minutes`, and `congestion_level` (`LOW` / `MODERATE` / `HIGH`).
 - **Bill of Lading & Dynamic ETA Exception Engine:** Deterministically binds a mock Bill of Lading (`MEL-BOL-*`), cargo manifest, `target_berth`, and `scheduled_eta` per MMSI, calculates Haversine distance and `predicted_eta`, and flags `delay_risk` exceptions when anchorage dwell exceeds `15 min` (`1 min` in `MOCK_MODE`) or ETA slips more than `30 min`.
 - **Live EDI / Webhook Event Stream:** Emits structured JSON milestone events (`VESSEL_ENTERED_ANCHORAGE`, `DWELL_THRESHOLD_EXCEEDED`, `ETA_SLIP_DETECTED`, `VESSEL_BERTHED`) into a 50-event ring buffer pushed over `/ws/ships` and displayed in a collapsible bottom drawer.
-- **Live Pelyr AIS Stream & Dynamic Region Switching:** Connects to `wss://stream.pelyr.com/v1/stream`, supports live region switching via `POST /api/bbox` (preset ocean regions + **"Track This Area"** viewport control with area-cap protection), 2D CPA/TCPA proximity alerts (`<= 0.5 NM` within `15 min`), and 15-minute stale vessel pruning.
+- **Live Pelyr AIS Stream & Dynamic Region Switching:** Connects to `wss://stream.pelyr.com/v1/stream`, supports live region switching via `POST /api/bbox` (preset ocean regions + **"Track This Area"** viewport control with area-cap protection), H3 Resolution 6 spatially-bucketed 2D CPA/TCPA proximity alerts (`<= 0.5 NM` within `15 min`), and 15-minute stale vessel pruning.
 - **Offline Mock Mode & Stress-Test Scaling (`MOCK_MODE=true`, `MOCK_VESSELS`):** Simulates configurable vessel counts (default `25`, up to `5000+`) in Port Phillip Bay across shipping channels, anchorage dwell/exception scenarios, and berth terminals.
 - **Hot-Path Latency Profiler (`backend/metrics.py` & `GET /api/metrics`):** Tracks rolling 200-sample `p50`/`p95`/`p99` latencies for `cpa_ms`, `geofence_eta_ms`, `broadcast_ms`, and `total_tick_ms`, along with `updates_per_sec` and average `payload_kb`.
 - **SQLite WAL Persistence & Live/Replay Time Scrubber (`backend/db.py`):** Persists milestone events immediately and vessel position snapshots every `30s` (`5s` in `MOCK_MODE`) to `data/tracker.db` in WAL mode with 24-hour automatic retention, hydrating the event drawer on restart and powering historical replay via `/api/history/range`, `/api/history/snapshot`, `/api/events`, and the bottom **LIVE / REPLAY** time scrubber.
@@ -19,7 +19,7 @@ A live, dark-mode maritime radar and supply-chain exception dashboard centered o
 boat-tracker/
 ├── backend/
 │   ├── __init__.py
-│   ├── cpa.py          # 2D CPA / TCPA proximity math
+│   ├── cpa.py          # H3 Res-6 spatially bucketed 2D CPA / TCPA proximity math
 │   ├── db.py           # SQLite (WAL) persistence for events & vessel snapshots
 │   ├── logistics.py    # Geofences, ray-casting, dwell, BOL manifest, ETA & events
 │   ├── main.py         # FastAPI app, Pelyr AIS client, /api/*, /ws/ships
